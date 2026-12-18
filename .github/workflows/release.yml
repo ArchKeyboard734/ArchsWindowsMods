@@ -1,0 +1,52 @@
+# Push a tag like v0.2.0 and this builds awm.exe and publishes it as a release.
+#   git tag v0.2.0
+#   git push origin v0.2.0
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  # also runnable by hand from the Actions tab (builds and keeps the exe as an artifact)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # the GNU toolchain for Windows brings its own MinGW linker, so nothing else is needed
+      - name: Install Rust (windows-gnu)
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
+          rustup default stable-x86_64-pc-windows-gnu
+
+      - name: Cache cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Build
+        run: cargo build --release --locked
+
+      - name: Keep the exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: awm
+          path: target/x86_64-pc-windows-gnu/release/awm.exe
+
+      - name: Publish the release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v3
+        with:
+          files: target/x86_64-pc-windows-gnu/release/awm.exe
+          generate_release_notes: true

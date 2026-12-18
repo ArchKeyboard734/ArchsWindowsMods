@@ -43,6 +43,9 @@ cargo build --release
 ```
 Output: `target\x86_64-pc-windows-gnu\release\awm.exe`
 
+Releases build themselves: push a tag like `v0.2.0` and GitHub Actions builds `awm.exe` and
+publishes it on the Releases page (`.github/workflows/release.yml`).
+
 ## Config
 
 `%APPDATA%\AWM\awm.ini` (`key = value`); any key can also be set with an env var `AWM_<KEY>`.

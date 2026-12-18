@@ -214,7 +214,8 @@ pub fn present(hwnd: HWND, back: &Back, scale: f64) {
 /// Put the last frame on screen, placed and cut as the animation (if any) has it now.
 fn compose(hwnd: HWND) {
     let key = hwnd.0 as isize;
-    let anim = ANIMS.with(|m| m.borrow().get(&key).copied());
+    // a finished opening animation is no animation: frames then take the plain (fast) path
+    let anim = ANIMS.with(|m| m.borrow().get(&key).copied()).filter(|a| !(a.shown && !a.running && !a.closing && a.s >= 1.0));
     FRAMES.with(|f| {
         let f = f.borrow();
         let Some(fr) = f.get(&key) else { return };

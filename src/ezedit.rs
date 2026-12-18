@@ -41,7 +41,7 @@ const COPY: &str = "M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v1
 const CLOSE: &str = "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z";
 const CHECK: &str = "M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z";
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tool {
     Pen,
     Rect,
@@ -49,7 +49,7 @@ enum Tool {
     Pixel,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Btn {
     Tool(Tool),
     Rotate,
@@ -120,6 +120,11 @@ struct Ed {
     dw: i32,
     dh: i32,
     dirty_disp: bool,
+    /// bumped whenever the shown picture is rebuilt
+    gen: u64,
+    /// the frame without the moving parts, and what it was drawn for
+    base: Vec<u32>,
+    base_key: u64,
     /// the dragged points so far (image coordinates)
     drag: Vec<(f32, f32)>,
     hot: Option<Btn>,
@@ -273,6 +278,9 @@ unsafe fn open_img(id: u64, px: Vec<u32>, iw: u32, ih: u32) {
             dw: 0,
             dh: 0,
             dirty_disp: true,
+            gen: 0,
+            base: Vec::new(),
+            base_key: 0,
             drag: Vec::new(),
             hot: None,
             done: None,
@@ -510,6 +518,34 @@ fn output(e: &Ed) -> Img {
     }
 }
 
+/// Mix `col` over a rectangle of the frame: `a` of 256 parts (0 = darken to black by 256-a).
+fn shade(px: &mut [u32], w: i32, h: i32, r: R, col: Col, a: u32) {
+    let (l, t, rr, b) = (r.l.max(0), r.t.max(0), r.r.min(w), r.b.min(h));
+    if rr <= l || b <= t {
+        return;
+    }
+    let (cr, cg) = (col & 0xFF00FF, col & 0x00FF00);
+    let (ka, kb) = if col == 0 { (a, 0) } else { (256 - a.min(256), a.min(256)) };
+    for y in t..b {
+        let row = &mut px[(y * w + l) as usize..(y * w + rr) as usize];
+        for p in row {
+            let rb = (((*p & 0xFF00FF) * ka + cr * kb) >> 8) & 0xFF00FF;
+            let g = (((*p & 0x00FF00) * ka + cg * kb) >> 8) & 0x00FF00;
+            *p = rb | g;
+        }
+    }
+}
+
+/// A long stroke drawn as short pieces, so each piece only touches pixels near the line.
+fn seg(cv: &crate::canvas::Canvas, p: (f32, f32), q: (f32, f32), lw: f32, col: Col, a: f32) {
+    let len = ((q.0 - p.0).powi(2) + (q.1 - p.1).powi(2)).sqrt();
+    let n = (len / (3.0 * lw).max(12.0)).ceil().max(1.0) as i32;
+    for i in 0..n {
+        let (u, v) = (i as f32 / n as f32, (i + 1) as f32 / n as f32);
+        cv.line(p.0 + (q.0 - p.0) * u, p.1 + (q.1 - p.1) * u, p.0 + (q.0 - p.0) * v, p.1 + (q.1 - p.1) * v, lw, col, a);
+    }
+}
+
 /// The crop box on screen.
 fn crop_on_screen(e: &Ed, vr: R, k: f32) -> (f32, f32, f32, f32) {
     let f = |v: i32, o: i32| o as f32 + v as f32 * k;
@@ -725,9 +761,24 @@ unsafe fn paint(e: &mut Ed) {
         e.dw = vr.w();
         e.dh = vr.h();
         e.dirty_disp = false;
+        e.gen += 1;
     }
     let mut back = Back::new(w, h);
     let cv = back.canvas();
+    // everything that stays put while dragging is drawn once and kept; a frame is then a copy
+    // of it plus the few lines that move (the old way redrew every icon and every shape per pixel
+    // on each mouse move)
+    let now = now_ms();
+    let tb = toolbar(w, h, s);
+    let close_armed = e.close_armed.map(|t| now - t < 2500.0).unwrap_or(false);
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut hs = std::collections::hash_map::DefaultHasher::new();
+        let done = e.done.filter(|(_, t)| now - t < 900.0).map(|(b, _)| b);
+        (w, h, e.gen, e.hot, e.tool, e.color, e.size.to_bits(), e.slider_drag, done, close_armed, e.undo.is_empty(), e.redo.is_empty()).hash(&mut hs);
+        hs.finish()
+    };
+    if key != e.base_key || e.base.len() != (w * h) as usize {
     cv.fill(R { l: 0, t: 0, r: w, b: h }, BG);
     let a = area(w, h, s);
     cv.rrect(a, 6.0 * sf, WELL, 1.0);
@@ -740,84 +791,7 @@ unsafe fn paint(e: &mut Ed) {
             px[i..i + e.dw as usize].copy_from_slice(&e.disp[s..s + e.dw as usize]);
         }
     }
-    // what is being dragged
-    if e.drag.len() >= 2 {
-        let to = |p: (f32, f32)| (vr.l as f32 + p.0 * k, vr.t as f32 + p.1 * k);
-        let col = COLORS[e.color];
-        let lw = width(e) * sf;
-        let (a0, b0) = (to(e.drag[0]), to(*e.drag.last().unwrap()));
-        let (l, t, r, b) = (a0.0.min(b0.0), a0.1.min(b0.1), a0.0.max(b0.0), a0.1.max(b0.1));
-        match e.tool {
-            Tool::Pen => {
-                for wnd in e.drag.windows(2) {
-                    let (p, q) = (to(wnd[0]), to(wnd[1]));
-                    cv.line(p.0, p.1, q.0, q.1, lw, col, 1.0);
-                }
-            }
-            Tool::Line => cv.line(a0.0, a0.1, b0.0, b0.1, lw, col, 1.0),
-            Tool::Rect => {
-                for (p, q) in [((l, t), (r, t)), ((r, t), (r, b)), ((r, b), (l, b)), ((l, b), (l, t))] {
-                    cv.line(p.0, p.1, q.0, q.1, lw, col, 1.0);
-                }
-            }
-            Tool::Pixel => {
-                cv.rrect(R { l: l as i32, t: t as i32, r: r as i32, b: b as i32 }, 0.0, c(255, 255, 255), 0.15);
-                for (p, q) in [((l, t), (r, t)), ((r, t), (r, b)), ((r, b), (l, b)), ((l, b), (l, t))] {
-                    cv.line(p.0, p.1, q.0, q.1, 1.5 * sf, c(255, 255, 255), 0.95);
-                }
-            }
-            }
-    }
-    // the crop: what is left out goes dark (in every tool), and in the crop tool the box has
-    // handles on its corners and edges
-    {
-        let (l, t, r, b) = crop_on_screen(e, vr, k);
-        let (li, ti, ri, bi) = (l.round() as i32, t.round() as i32, r.round() as i32, b.round() as i32);
-        let dark = |rr: R| {
-            if rr.w() > 0 && rr.h() > 0 {
-                cv.rrect(rr, 0.0, c(0, 0, 0), 0.6);
-            }
-        };
-        dark(R { l: vr.l, t: vr.t, r: vr.r, b: ti });
-        dark(R { l: vr.l, t: bi, r: vr.r, b: vr.b });
-        dark(R { l: vr.l, t: ti, r: li, b: bi });
-        dark(R { l: ri, t: ti, r: vr.r, b: bi });
-        {
-            let white = c(255, 255, 255);
-            // thirds, while the box is being moved or sized
-            if e.crop_drag.is_some() {
-                for i in 1..3 {
-                    let fx = l + (r - l) * i as f32 / 3.0;
-                    let fy = t + (b - t) * i as f32 / 3.0;
-                    cv.line(fx, t, fx, b, 1.0 * sf, white, 0.35);
-                    cv.line(l, fy, r, fy, 1.0 * sf, white, 0.35);
-                }
-            }
-            for (p, q) in [((l, t), (r, t)), ((r, t), (r, b)), ((r, b), (l, b)), ((l, b), (l, t))] {
-                cv.line(p.0, p.1, q.0, q.1, 1.5 * sf, white, 0.95);
-            }
-            // corner brackets and edge bars, inside the box so they never leave the image
-            let (hl, hw) = (16.0 * sf, 4.0 * sf);
-            let o = hw / 2.0;
-            for (cx, cy, dx, dy) in [(l, t, 1.0, 1.0), (r, t, -1.0, 1.0), (l, b, 1.0, -1.0), (r, b, -1.0, -1.0)] {
-                cv.line(cx + o * dx, cy + o * dy, cx + (hl) * dx, cy + o * dy, hw, white, 1.0);
-                cv.line(cx + o * dx, cy + o * dy, cx + o * dx, cy + (hl) * dy, hw, white, 1.0);
-            }
-            let (mx, my) = ((l + r) / 2.0, (t + b) / 2.0);
-            if r - l > 4.0 * hl {
-                cv.line(mx - hl / 2.0, t + o, mx + hl / 2.0, t + o, hw, white, 1.0);
-                cv.line(mx - hl / 2.0, b - o, mx + hl / 2.0, b - o, hw, white, 1.0);
-            }
-            if b - t > 4.0 * hl {
-                cv.line(l + o, my - hl / 2.0, l + o, my + hl / 2.0, hw, white, 1.0);
-                cv.line(r - o, my - hl / 2.0, r - o, my + hl / 2.0, hw, white, 1.0);
-            }
-        }
-    }
     // toolbar
-    let now = now_ms();
-    let tb = toolbar(w, h, s);
-    let close_armed = e.close_armed.map(|t| now - t < 2500.0).unwrap_or(false);
     for (r, b) in &tb {
         let (cx, cy) = ((r.l + r.r) as f32 / 2.0, (r.t + r.b) as f32 / 2.0);
         let hot = e.hot == Some(*b);
@@ -908,6 +882,88 @@ unsafe fn paint(e: &mut Ed) {
                 };
                 cv.path_icon(icon, cx, cy, isz, if off { c(100, 100, 100) } else { TEXT }, 1.0);
             }
+        }
+    }
+        e.base.clear();
+        e.base.extend_from_slice(back.px());
+        e.base_key = key;
+    } else {
+        back.px_mut().copy_from_slice(&e.base);
+    }
+    // what is being dragged
+    if e.drag.len() >= 2 {
+        let to = |p: (f32, f32)| (vr.l as f32 + p.0 * k, vr.t as f32 + p.1 * k);
+        let col = COLORS[e.color];
+        let lw = width(e) * sf;
+        let (a0, b0) = (to(e.drag[0]), to(*e.drag.last().unwrap()));
+        let (l, t, r, b) = (a0.0.min(b0.0), a0.1.min(b0.1), a0.0.max(b0.0), a0.1.max(b0.1));
+        match e.tool {
+            Tool::Pen => {
+                for wnd in e.drag.windows(2) {
+                    let (p, q) = (to(wnd[0]), to(wnd[1]));
+                    cv.line(p.0, p.1, q.0, q.1, lw, col, 1.0);
+                }
+            }
+            Tool::Line => seg(&cv, a0, b0, lw, col, 1.0),
+            Tool::Rect => {
+                for (p, q) in [((l, t), (r, t)), ((r, t), (r, b)), ((r, b), (l, b)), ((l, b), (l, t))] {
+                    seg(&cv, p, q, lw, col, 1.0);
+                }
+            }
+            Tool::Pixel => {
+                cv.rrect(R { l: l as i32, t: t as i32, r: r as i32, b: b as i32 }, 0.0, c(255, 255, 255), 0.15);
+                for (p, q) in [((l, t), (r, t)), ((r, t), (r, b)), ((r, b), (l, b)), ((l, b), (l, t))] {
+                    cv.line(p.0, p.1, q.0, q.1, 1.5 * sf, c(255, 255, 255), 0.95);
+                }
+            }
+            }
+    }
+    // the crop: what is left out goes dark, and the box has handles on its corners and edges.
+    // All straight, so it is plain rectangle fills: cheap enough for every mouse move
+    {
+        let (l, t, r, b) = crop_on_screen(e, vr, k);
+        let (li, ti, ri, bi) = (l.round() as i32, t.round() as i32, r.round() as i32, b.round() as i32);
+        let px = back.px_mut();
+        for rr in [R { l: vr.l, t: vr.t, r: vr.r, b: ti }, R { l: vr.l, t: bi, r: vr.r, b: vr.b }, R { l: vr.l, t: ti, r: li, b: bi }, R { l: ri, t: ti, r: vr.r, b: bi }] {
+            shade(px, w, h, rr, 0, 102); // 40% of the colour left
+        }
+        let white = c(255, 255, 255);
+        if e.crop_drag.is_some() {
+            // thirds, while the box is being sized
+            for i in 1..3 {
+                let fx = li + (ri - li) * i / 3;
+                let fy = ti + (bi - ti) * i / 3;
+                shade(px, w, h, R { l: fx, t: ti, r: fx + 1, b: bi }, white, 90);
+                shade(px, w, h, R { l: li, t: fy, r: ri, b: fy + 1 }, white, 90);
+            }
+        }
+        let bw = ((1.5 * sf).round() as i32).max(1);
+        for rr in [R { l: li, t: ti, r: ri, b: ti + bw }, R { l: li, t: bi - bw, r: ri, b: bi }, R { l: li, t: ti, r: li + bw, b: bi }, R { l: ri - bw, t: ti, r: ri, b: bi }] {
+            shade(px, w, h, rr, white, 245);
+        }
+        // corner brackets and edge bars, inside the box so they never leave the image
+        let (hl, hw) = ((16.0 * sf) as i32, ((4.0 * sf).round() as i32).max(2));
+        let mut bars = vec![
+            R { l: li, t: ti, r: li + hl, b: ti + hw },
+            R { l: li, t: ti, r: li + hw, b: ti + hl },
+            R { l: ri - hl, t: ti, r: ri, b: ti + hw },
+            R { l: ri - hw, t: ti, r: ri, b: ti + hl },
+            R { l: li, t: bi - hw, r: li + hl, b: bi },
+            R { l: li, t: bi - hl, r: li + hw, b: bi },
+            R { l: ri - hl, t: bi - hw, r: ri, b: bi },
+            R { l: ri - hw, t: bi - hl, r: ri, b: bi },
+        ];
+        let (mx, my) = ((li + ri) / 2, (ti + bi) / 2);
+        if ri - li > 4 * hl {
+            bars.push(R { l: mx - hl / 2, t: ti, r: mx + hl / 2, b: ti + hw });
+            bars.push(R { l: mx - hl / 2, t: bi - hw, r: mx + hl / 2, b: bi });
+        }
+        if bi - ti > 4 * hl {
+            bars.push(R { l: li, t: my - hl / 2, r: li + hw, b: my + hl / 2 });
+            bars.push(R { l: ri - hw, t: my - hl / 2, r: ri, b: my + hl / 2 });
+        }
+        for rr in bars {
+            shade(px, w, h, rr, white, 256);
         }
     }
     // the image's size, and what a click on the close button would lose

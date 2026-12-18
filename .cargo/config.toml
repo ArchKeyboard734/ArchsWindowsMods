@@ -1,0 +1,4 @@
+# Build with the GNU toolchain: put a MinGW-w64 gcc (e.g. WinLibs, `winget install BrechtSanders.WinLibs.POSIX.UCRT`)
+# on PATH before running cargo.
+[build]
+target = "x86_64-pc-windows-gnu"

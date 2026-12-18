@@ -1,0 +1,1159 @@
+//! FlickWindows: flick a window by its title bar and it knows what you meant.
+//!
+//!   * flick toward another monitor -> flies over and goes fullscreen there
+//!   * flick up                     -> flies up, hits the top edge, goes fullscreen
+//!   * flick down                   -> flies down, hits the bottom edge, minimizes
+//!
+//! The animation never resizes the real window frame by frame. Instead a topmost overlay
+//! shows a live DWM thumbnail of the window and only the overlay is moved/scaled (on the
+//! GPU, paced to the display's vsync). The real window is parked out of sight meanwhile and
+//! put into its final state once, at the end.
+#![windows_subsystem = "windows"]
+
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::io::Write;
+use std::mem::{size_of, zeroed};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::HiDpi::{
+    SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+use windows::Win32::UI::Shell::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+// ============================================================================
+//  Settings (optional overrides: flick-windows.ini next to the exe, "key = value")
+// ============================================================================
+#[derive(Clone)]
+struct Cfg {
+    /// px/s at release. Slower than this is a normal drop.
+    min_speed: f64,
+    /// 0.5 = the flick must be within 60 degrees of a monitor's direction (or of "up"/"down").
+    cone_cos: f64,
+    up_fullscreen: bool,
+    down_minimize: bool,
+    /// Flight speed = flick speed x gain, clamped to [fly_min, fly_max] px/s.
+    fly_gain: f64,
+    fly_min: f64,
+    fly_max: f64,
+    /// A flight that grows to fullscreen takes between these many ms.
+    scale_min_ms: f64,
+    scale_max_ms: f64,
+    max_speed: f64,
+    vel_window_ms: f64,
+    /// Debug: multiply every animation time (5 = five times slower).
+    slow: f64,
+    /// Debug: hide the real window with alpha 0 instead of parking it off-screen.
+    hide_alpha: bool,
+}
+
+impl Default for Cfg {
+    fn default() -> Self {
+        Cfg {
+            min_speed: 1500.0,
+            cone_cos: 0.5,
+            up_fullscreen: true,
+            down_minimize: true,
+            fly_gain: 1.4,
+            fly_min: 3000.0,
+            fly_max: 14000.0,
+            scale_min_ms: 150.0,
+            scale_max_ms: 260.0,
+            max_speed: 9000.0,
+            vel_window_ms: 90.0,
+            slow: 1.0,
+            hide_alpha: false,
+        }
+    }
+}
+
+fn load_cfg() -> Cfg {
+    let mut c = Cfg::default();
+    let mut apply = |k: &str, v: &str| {
+        let f = v.parse::<f64>().ok();
+        let b = matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on");
+        match k {
+            "min_speed" => f.map(|x| c.min_speed = x).unwrap_or(()),
+            "cone_cos" => f.map(|x| c.cone_cos = x).unwrap_or(()),
+            "up_fullscreen" => c.up_fullscreen = b,
+            "down_minimize" => c.down_minimize = b,
+            "fly_gain" => f.map(|x| c.fly_gain = x).unwrap_or(()),
+            "fly_min" => f.map(|x| c.fly_min = x).unwrap_or(()),
+            "fly_max" => f.map(|x| c.fly_max = x).unwrap_or(()),
+            "scale_min_ms" => f.map(|x| c.scale_min_ms = x).unwrap_or(()),
+            "scale_max_ms" => f.map(|x| c.scale_max_ms = x).unwrap_or(()),
+            "max_speed" => f.map(|x| c.max_speed = x).unwrap_or(()),
+            "vel_window_ms" => f.map(|x| c.vel_window_ms = x).unwrap_or(()),
+            "slow" => f.map(|x| c.slow = x).unwrap_or(()),
+            "hide_alpha" => c.hide_alpha = b,
+            _ => {}
+        }
+    };
+    if let Ok(exe) = std::env::current_exe() {
+        let ini = exe.with_file_name("flick-windows.ini");
+        if let Ok(text) = std::fs::read_to_string(ini) {
+            for line in text.lines() {
+                let line = line.split([';', '#']).next().unwrap_or("").trim();
+                if let Some((k, v)) = line.split_once('=') {
+                    apply(&k.trim().to_ascii_lowercase(), v.trim());
+                }
+            }
+        }
+    }
+    for (k, v) in std::env::vars() {
+        if let Some(name) = k.strip_prefix("FLICK_") {
+            apply(&name.to_ascii_lowercase(), &v);
+        }
+    }
+    c
+}
+
+// ============================================================================
+//  Small helpers
+// ============================================================================
+static ENABLED: AtomicBool = AtomicBool::new(true);
+static QUIT: AtomicBool = AtomicBool::new(false);
+static ICON_ON: AtomicIsize = AtomicIsize::new(0);
+static ICON_OFF: AtomicIsize = AtomicIsize::new(0);
+const WM_TRAY: u32 = WM_APP + 1;
+
+fn log(msg: &str) {
+    if let Ok(path) = std::env::var("FLICK_LOG") {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+}
+
+fn now_ms() -> f64 {
+    static FREQ: OnceLock<f64> = OnceLock::new();
+    let f = *FREQ.get_or_init(|| unsafe {
+        let mut f = 0i64;
+        let _ = QueryPerformanceFrequency(&mut f);
+        f as f64
+    });
+    let mut c = 0i64;
+    unsafe {
+        let _ = QueryPerformanceCounter(&mut c);
+    }
+    c as f64 * 1000.0 / f
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct R {
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+}
+impl R {
+    fn w(&self) -> i32 {
+        self.r - self.l
+    }
+    fn h(&self) -> i32 {
+        self.b - self.t
+    }
+    fn from(rc: RECT) -> R {
+        R { l: rc.left, t: rc.top, r: rc.right, b: rc.bottom }
+    }
+    fn rect(&self) -> RECT {
+        RECT { left: self.l, top: self.t, right: self.r, bottom: self.b }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Mon {
+    full: R,
+    work: R,
+}
+
+unsafe extern "system" fn enum_mon(hm: HMONITOR, _: HDC, _: *mut RECT, lp: LPARAM) -> BOOL {
+    let v = &mut *(lp.0 as *mut Vec<Mon>);
+    let mut mi: MONITORINFO = zeroed();
+    mi.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(hm, &mut mi).as_bool() {
+        v.push(Mon { full: R::from(mi.rcMonitor), work: R::from(mi.rcWork) });
+    }
+    TRUE
+}
+
+fn monitors() -> Vec<Mon> {
+    let mut v: Vec<Mon> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(enum_mon), LPARAM(&mut v as *mut _ as isize));
+    }
+    v
+}
+
+/// Monitor with the most overlap with `r` (nearest centre if it overlaps none).
+fn best_monitor(mons: &[Mon], r: R) -> usize {
+    let (cx, cy) = ((r.l + r.r) as f64 / 2.0, (r.t + r.b) as f64 / 2.0);
+    let mut best = 0;
+    let mut best_area = -1i64;
+    let mut best_dist = f64::MAX;
+    for (i, m) in mons.iter().enumerate() {
+        let ow = r.r.min(m.full.r) - r.l.max(m.full.l);
+        let oh = r.b.min(m.full.b) - r.t.max(m.full.t);
+        let area = if ow > 0 && oh > 0 { ow as i64 * oh as i64 } else { 0 };
+        let d = (cx - (m.full.l + m.full.r) as f64 / 2.0).powi(2)
+            + (cy - (m.full.t + m.full.b) as f64 / 2.0).powi(2);
+        if area > best_area || (area == 0 && best_area == 0 && d < best_dist) {
+            best = i;
+            best_area = area;
+            best_dist = d;
+        }
+    }
+    best
+}
+
+/// The other monitor the flick points at, if any is within the cone.
+fn pick_target(mons: &[Mon], m0: usize, vx: f64, vy: f64, cone: f64) -> Option<usize> {
+    let sp = (vx * vx + vy * vy).sqrt();
+    let (ux, uy) = (vx / sp, vy / sp);
+    let c0 = &mons[m0].full;
+    let (cx, cy) = ((c0.l + c0.r) as f64 / 2.0, (c0.t + c0.b) as f64 / 2.0);
+    let mut best = None;
+    let mut best_cos = cone;
+    for (i, m) in mons.iter().enumerate() {
+        if i == m0 {
+            continue;
+        }
+        let dx = (m.full.l + m.full.r) as f64 / 2.0 - cx;
+        let dy = (m.full.t + m.full.b) as f64 / 2.0 - cy;
+        let dist = (dx * dx + dy * dy).sqrt();
+        if dist == 0.0 {
+            continue;
+        }
+        let c = (dx * ux + dy * uy) / dist;
+        if c >= best_cos {
+            best = Some(i);
+            best_cos = c;
+        }
+    }
+    best
+}
+
+/// Window rect and the "visible" rect (Windows 10 windows have invisible resize borders).
+unsafe fn get_rects(hwnd: HWND) -> Option<(R, R)> {
+    let mut wr = RECT::default();
+    GetWindowRect(hwnd, &mut wr).ok()?;
+    let mut vr = RECT::default();
+    if DwmGetWindowAttribute(
+        hwnd,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut vr as *mut _ as *mut c_void,
+        size_of::<RECT>() as u32,
+    )
+    .is_err()
+    {
+        vr = wr;
+    }
+    Some((R::from(wr), R::from(vr)))
+}
+
+fn lerp(a: f64, b: f64, p: f64) -> f64 {
+    a + (b - a) * p
+}
+
+fn clamp_span(p: i32, size: i32, lo: i32, hi: i32) -> i32 {
+    if size >= hi - lo {
+        lo
+    } else {
+        p.min(hi - size).max(lo)
+    }
+}
+
+// ============================================================================
+//  Tray icon: a red star
+// ============================================================================
+fn point_in_poly(poly: &[(f64, f64)], x: f64, y: f64) -> bool {
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Antialiased 5-point star as straight-alpha BGRA, size x size, top-down.
+fn star_pixels(size: i32, rgb: (u8, u8, u8)) -> Vec<u8> {
+    let s = size as f64;
+    let (cx, cy) = (s / 2.0, s / 2.0 + s * 0.03);
+    let (outer, inner) = (s * 0.48, s * 0.48 * 0.382);
+    let poly: Vec<(f64, f64)> = (0..10)
+        .map(|k| {
+            let a = -std::f64::consts::FRAC_PI_2 + k as f64 * std::f64::consts::PI / 5.0;
+            let r = if k % 2 == 0 { outer } else { inner };
+            (cx + r * a.cos(), cy + r * a.sin())
+        })
+        .collect();
+    let mut px = vec![0u8; (size * size * 4) as usize];
+    const SS: i32 = 4;
+    for y in 0..size {
+        for x in 0..size {
+            let mut hit = 0;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let fx = x as f64 + (sx as f64 + 0.5) / SS as f64;
+                    let fy = y as f64 + (sy as f64 + 0.5) / SS as f64;
+                    if point_in_poly(&poly, fx, fy) {
+                        hit += 1;
+                    }
+                }
+            }
+            let a = (hit * 255 / (SS * SS)) as u8;
+            let i = ((y * size + x) * 4) as usize;
+            px[i] = rgb.2;
+            px[i + 1] = rgb.1;
+            px[i + 2] = rgb.0;
+            px[i + 3] = a;
+        }
+    }
+    px
+}
+
+unsafe fn make_star_icon(size: i32, rgb: (u8, u8, u8)) -> HICON {
+    let px = star_pixels(size, rgb);
+    let mut bmi: BITMAPINFO = zeroed();
+    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.bmiHeader.biWidth = size;
+    bmi.bmiHeader.biHeight = -size;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB.0;
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+    std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len());
+    let mask = CreateBitmap(size, size, 1, 1, None);
+    let ii = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
+    let icon = CreateIconIndirect(&ii).unwrap();
+    let _ = DeleteObject(color.into());
+    let _ = DeleteObject(mask.into());
+    icon
+}
+
+unsafe fn tray_data(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
+    let mut nid: NOTIFYICONDATAW = zeroed();
+    nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+    nid.hWnd = hwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAY;
+    nid.hIcon = icon;
+    for (i, c) in tip.encode_utf16().take(127).enumerate() {
+        nid.szTip[i] = c;
+    }
+    nid
+}
+
+unsafe fn refresh_tray(hwnd: HWND) {
+    let on = ENABLED.load(Ordering::Relaxed);
+    let icon = HICON(
+        (if on { ICON_ON.load(Ordering::Relaxed) } else { ICON_OFF.load(Ordering::Relaxed) })
+            as *mut c_void,
+    );
+    let tip = if on { "Flick Windows: on" } else { "Flick Windows: off" };
+    let nid = tray_data(hwnd, icon, tip);
+    let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+unsafe fn show_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu().unwrap();
+    let on = ENABLED.load(Ordering::Relaxed);
+    let flags = if on { MF_STRING | MF_CHECKED } else { MF_STRING };
+    let _ = AppendMenuW(menu, flags, 1, w!("Flicking enabled"));
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let _ = AppendMenuW(menu, MF_STRING, 2, w!("Exit"));
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, Some(0), hwnd, None);
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    let _ = DestroyMenu(menu);
+}
+
+unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_TRAY => {
+            match (lp.0 as u32) & 0xFFFF {
+                WM_LBUTTONUP => {
+                    ENABLED.fetch_xor(true, Ordering::Relaxed);
+                    refresh_tray(hwnd);
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => show_menu(hwnd),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_COMMAND => {
+            match wp.0 & 0xFFFF {
+                1 => {
+                    ENABLED.fetch_xor(true, Ordering::Relaxed);
+                    refresh_tray(hwnd);
+                }
+                2 => QUIT.store(true, Ordering::Relaxed),
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCHITTEST => LRESULT(-1), // HTTRANSPARENT: clicks fall through
+        WM_ERASEBKGND => LRESULT(1),
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+// ============================================================================
+//  Parking the real window (so only the overlay is seen), with a safety net
+// ============================================================================
+static PARKED: Mutex<Vec<(isize, R, isize)>> = Mutex::new(Vec::new());
+
+/// Hide the real window. Returns false if it could not be hidden.
+unsafe fn hide_real(hwnd: HWND, orig: R, alpha_mode: bool) {
+    let mut ex = 0isize;
+    if alpha_mode {
+        ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 0, LWA_ALPHA);
+    } else {
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            -32000,
+            -32000,
+            0,
+            0,
+            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+    if let Ok(mut p) = PARKED.lock() {
+        p.push((hwnd.0 as isize, orig, if alpha_mode { ex } else { -1 }));
+    }
+}
+
+/// Undo `hide_real` without changing its size/state (used for recovery).
+unsafe fn unhide_real(hwnd: HWND) {
+    let entry = PARKED.lock().ok().and_then(|mut p| {
+        let i = p.iter().position(|e| e.0 == hwnd.0 as isize)?;
+        Some(p.remove(i))
+    });
+    if let Some((_, orig, ex)) = entry {
+        if ex >= 0 {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                orig.l,
+                orig.t,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
+}
+
+fn restore_all_parked() {
+    let all: Vec<isize> = PARKED.lock().map(|p| p.iter().map(|e| e.0).collect()).unwrap_or_default();
+    for h in all {
+        unsafe { unhide_real(HWND(h as *mut c_void)) };
+    }
+}
+
+/// Put the (hidden) window into its final state in one call. `restore` is the rect (screen
+/// coordinates) it should come back to when un-maximized/restored.
+unsafe fn place_final(hwnd: HWND, show_cmd: SHOW_WINDOW_CMD, restore: R, alpha_mode: bool) {
+    let mut wp: WINDOWPLACEMENT = zeroed();
+    wp.length = size_of::<WINDOWPLACEMENT>() as u32;
+    if GetWindowPlacement(hwnd, &mut wp).is_err() {
+        let _ = ShowWindow(hwnd, show_cmd);
+        return;
+    }
+    // rcNormalPosition is in "workspace" coordinates: learn the offset from where it is now.
+    let mut cur = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut cur);
+    let (ox, oy) = (wp.rcNormalPosition.left - cur.left, wp.rcNormalPosition.top - cur.top);
+    wp.rcNormalPosition = RECT {
+        left: restore.l + ox,
+        top: restore.t + oy,
+        right: restore.r + ox,
+        bottom: restore.b + oy,
+    };
+    wp.showCmd = show_cmd.0 as u32;
+    wp.flags = WPF_ASYNCWINDOWPLACEMENT;
+    let _ = alpha_mode;
+    let _ = SetWindowPlacement(hwnd, &wp);
+}
+
+// ============================================================================
+//  Drag tracking and flights
+// ============================================================================
+struct Drag {
+    hwnd: HWND,
+    sx: i32,
+    sy: i32,
+    origin: (i32, i32),
+    moved: bool,
+    samples: VecDeque<(f64, i32, i32)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Move,
+    Bump,
+    BumpDown,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    Prep,
+    Fly,
+    Suck,
+    Settle,
+}
+
+struct Flight {
+    hwnd: HWND,
+    kind: Kind,
+    target: usize,
+    speed: f64,
+    phase: Phase,
+    start_at: f64,
+    size0: (i32, i32),
+    // set when the flight actually starts
+    wr: R,
+    vr: R,
+    s: R,
+    e: R,
+    restore: R,
+    scale: bool,
+    can_max: bool,
+    t0: f64,
+    ms: f64,
+    suck_to: (f64, f64),
+    overlay: HWND,
+    thumb: isize,
+    src: RECT,
+    frames_left: i32,
+}
+
+struct App {
+    cfg: Cfg,
+    was_down: bool,
+    drag: Option<Drag>,
+    flight: Option<Flight>,
+    overlay_inst: HINSTANCE,
+    swap: bool,
+}
+
+const SKIP_CLASSES: [&str; 5] =
+    ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "FlickOverlay"];
+
+unsafe fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(hwnd, &mut buf);
+    String::from_utf16_lossy(&buf[..n.max(0) as usize])
+}
+
+unsafe fn is_caption(hwnd: HWND, x: i32, y: i32) -> bool {
+    let lp = (((y & 0xFFFF) << 16) | (x & 0xFFFF)) as isize;
+    let mut res = 0usize;
+    let ok = SendMessageTimeoutW(
+        hwnd,
+        WM_NCHITTEST,
+        WPARAM(0),
+        LPARAM(lp),
+        SMTO_ABORTIFHUNG,
+        50,
+        Some(&mut res),
+    );
+    ok.0 != 0 && res as u32 == 2 // HTCAPTION
+}
+
+impl App {
+    fn lbutton_down(&self) -> bool {
+        let vk = if self.swap { VK_RBUTTON } else { VK_LBUTTON };
+        unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
+    }
+
+    /// One iteration of the main loop. Returns true while a flight is running
+    /// (the caller then paces itself to the display instead of sleeping).
+    fn step(&mut self) -> bool {
+        if self.flight.is_some() {
+            self.step_flight();
+            return self.flight.is_some();
+        }
+        let down = self.lbutton_down();
+        let enabled = ENABLED.load(Ordering::Relaxed);
+        if self.drag.is_none() && down && !self.was_down && enabled {
+            self.begin_drag();
+        } else if self.drag.is_some() {
+            self.track_drag(down);
+        }
+        self.was_down = down;
+        false
+    }
+
+    fn polling_wait_ms(&self) -> u32 {
+        if self.drag.is_some() {
+            3
+        } else {
+            10
+        }
+    }
+
+    fn begin_drag(&mut self) {
+        unsafe {
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_err() {
+                return;
+            }
+            let under = WindowFromPoint(pt);
+            if under.0.is_null() {
+                return;
+            }
+            let hwnd = GetAncestor(under, GA_ROOT);
+            if hwnd.0.is_null() || !IsWindowVisible(hwnd).as_bool() {
+                return;
+            }
+            if SKIP_CLASSES.contains(&class_name(hwnd).as_str()) {
+                return;
+            }
+            if !is_caption(hwnd, pt.x, pt.y) {
+                return;
+            }
+            let Some((wr, _)) = get_rects(hwnd) else { return };
+            let mut samples = VecDeque::new();
+            samples.push_back((now_ms(), pt.x, pt.y));
+            self.drag = Some(Drag {
+                hwnd,
+                sx: pt.x,
+                sy: pt.y,
+                origin: (wr.l, wr.t),
+                moved: false,
+                samples,
+            });
+        }
+    }
+
+    fn track_drag(&mut self, down: bool) {
+        let now = now_ms();
+        let Some(d) = self.drag.as_mut() else { return };
+        unsafe {
+            if !IsWindow(Some(d.hwnd)).as_bool() {
+                self.drag = None;
+                return;
+            }
+            let mut pt = POINT::default();
+            if GetCursorPos(&mut pt).is_ok() {
+                d.samples.push_back((now, pt.x, pt.y));
+                while d.samples.len() > 2 && now - d.samples[0].0 > 250.0 {
+                    d.samples.pop_front();
+                }
+                if (pt.x - d.sx).abs() + (pt.y - d.sy).abs() > 8 {
+                    d.moved = true;
+                }
+            }
+        }
+        if !down {
+            let d = self.drag.take().unwrap();
+            if d.moved {
+                self.try_flick(d, now);
+            }
+        }
+    }
+
+    /// On release: was it a flick, and what did it mean?
+    fn try_flick(&mut self, d: Drag, now: f64) {
+        let cfg = self.cfg.clone();
+        let last = *d.samples.back().unwrap();
+        let first = d
+            .samples
+            .iter()
+            .find(|s| now - s.0 <= cfg.vel_window_ms)
+            .copied()
+            .unwrap_or(last);
+        let dt = (last.0 - first.0) / 1000.0;
+        if dt < 0.02 {
+            return;
+        }
+        let mut vx = (last.1 - first.1) as f64 / dt;
+        let mut vy = (last.2 - first.2) as f64 / dt;
+        let mut sp = (vx * vx + vy * vy).sqrt();
+        log(&format!("release speed={sp:.0} vx={vx:.0} vy={vy:.0}"));
+        if sp < cfg.min_speed {
+            return;
+        }
+        if sp > cfg.max_speed {
+            let k = cfg.max_speed / sp;
+            vx *= k;
+            vy *= k;
+            sp = cfg.max_speed;
+        }
+        unsafe {
+            if IsZoomed(d.hwnd).as_bool() || IsIconic(d.hwnd).as_bool() {
+                return;
+            }
+            let Some((wr, vr)) = get_rects(d.hwnd) else { return };
+            if (wr.l - d.origin.0).abs() + (wr.t - d.origin.1).abs() < 12 {
+                return; // the window never really moved
+            }
+            let mons = monitors();
+            if mons.is_empty() {
+                return;
+            }
+            let m0 = best_monitor(&mons, vr);
+            let (kind, target) = if let Some(m1) = pick_target(&mons, m0, vx, vy, cfg.cone_cos) {
+                (Kind::Move, m1)
+            } else if cfg.up_fullscreen && -vy / sp >= cfg.cone_cos {
+                (Kind::Bump, m0)
+            } else if cfg.down_minimize && vy / sp >= cfg.cone_cos {
+                (Kind::BumpDown, m0)
+            } else {
+                return; // a fast drag, but not pointing anywhere
+            };
+            log(&format!("flick kind={} target={target}", kind as i32));
+            self.flight = Some(Flight {
+                hwnd: d.hwnd,
+                kind,
+                target,
+                speed: sp,
+                phase: Phase::Prep,
+                start_at: now + 25.0,
+                size0: (vr.w(), vr.h()),
+                wr: R::default(),
+                vr: R::default(),
+                s: R::default(),
+                e: R::default(),
+                restore: R::default(),
+                scale: false,
+                can_max: false,
+                t0: 0.0,
+                ms: 0.0,
+                suck_to: (0.0, 0.0),
+                overlay: HWND::default(),
+                thumb: 0,
+                src: RECT::default(),
+                frames_left: 0,
+            });
+        }
+    }
+
+    fn abort_flight(&mut self) {
+        if let Some(f) = self.flight.take() {
+            unsafe { Self::cleanup(&f) };
+        }
+    }
+
+    unsafe fn cleanup(f: &Flight) {
+        unhide_real(f.hwnd);
+        if f.thumb != 0 {
+            let _ = DwmUnregisterThumbnail(f.thumb);
+        }
+        if !f.overlay.0.is_null() {
+            let _ = DestroyWindow(f.overlay);
+        }
+    }
+
+    /// Prep ends: measure, build the overlay, hide the real window.
+    unsafe fn start_flight(&mut self, now: f64) -> bool {
+        let cfg = self.cfg.clone();
+        let Some(f) = self.flight.as_mut() else { return false };
+        let hwnd = f.hwnd;
+        if !IsWindow(Some(hwnd)).as_bool() || IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false; // the system snapped/maximized it on release: leave it alone
+        }
+        let Some((wr, vr)) = get_rects(hwnd) else { return false };
+        if (vr.w(), vr.h()) != f.size0 {
+            return false;
+        }
+        let mons = monitors();
+        let Some(mon) = mons.get(f.target).copied() else { return false };
+        let work = mon.work;
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        f.can_max = style & WS_MAXIMIZEBOX.0 != 0;
+        f.scale = f.can_max && f.kind != Kind::BumpDown;
+        f.wr = wr;
+        f.vr = vr;
+        f.s = vr;
+        let (vw, vh) = (vr.w(), vr.h());
+        let (il, it) = (vr.l - wr.l, vr.t - wr.t);
+
+        // where the window itself (not just its visible part) ends up
+        let (cx, cy);
+        match f.kind {
+            Kind::Move => {
+                cx = clamp_span((work.l + work.r - vw) / 2, vw, work.l, work.r);
+                cy = clamp_span((work.t + work.b - vh) / 2, vh, work.t, work.b);
+            }
+            Kind::Bump => {
+                cx = clamp_span(vr.l, vw, work.l, work.r);
+                cy = work.t;
+            }
+            Kind::BumpDown => {
+                cx = clamp_span(vr.l, vw, work.l, work.r);
+                cy = clamp_span(work.b - vh, vh, work.t, work.b);
+            }
+        }
+        let fly_rect = R { l: cx, t: cy, r: cx + vw, b: cy + vh };
+        f.e = if f.scale { work } else { fly_rect };
+        // restore rect (window-rect coordinates) for "un-fullscreen" / un-minimize
+        let rest_vis = if f.kind == Kind::Bump { vr } else { fly_rect };
+        f.restore = R {
+            l: rest_vis.l - il,
+            t: rest_vis.t - it,
+            r: rest_vis.l - il + wr.w(),
+            b: rest_vis.t - it + wr.h(),
+        };
+        f.suck_to = (
+            (mon.full.l + mon.full.r) as f64 / 2.0,
+            mon.full.b as f64 + 10.0,
+        );
+
+        // flight time follows the flick's speed
+        let dist = (((f.e.l - f.s.l) as f64).powi(2) + ((f.e.t - f.s.t) as f64).powi(2))
+            .sqrt()
+            .max(((f.e.w() - f.s.w()) as f64).abs())
+            .max(((f.e.h() - f.s.h()) as f64).abs());
+        let v = (f.speed * cfg.fly_gain).max(cfg.fly_min).min(cfg.fly_max);
+        let mut ms = (dist / v * 1000.0).max(40.0);
+        if f.scale {
+            ms = ms.max(cfg.scale_min_ms).min(cfg.scale_max_ms);
+        }
+        f.ms = ms * cfg.slow;
+
+        // overlay showing a live thumbnail of the window
+        let ov = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            w!("FlickOverlay"),
+            w!(""),
+            WS_POPUP,
+            vr.l,
+            vr.t,
+            vw,
+            vh,
+            None,
+            None,
+            Some(self.overlay_inst),
+            None,
+        );
+        let Ok(ov) = ov else { return false };
+        let Ok(thumb) = DwmRegisterThumbnail(ov, hwnd) else {
+            let _ = DestroyWindow(ov);
+            return false;
+        };
+        f.overlay = ov;
+        f.thumb = thumb;
+        f.src = RECT { left: il, top: it, right: il + vw, bottom: it + vh };
+        Self::update_thumb(f.thumb, f.src, vw, vh, 255);
+        let _ = SetWindowPos(
+            ov,
+            Some(HWND_TOPMOST),
+            vr.l,
+            vr.t,
+            vw,
+            vh,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+        // let DWM draw the overlay on top of the window before the window is hidden
+        let _ = DwmFlush();
+        let _ = DwmFlush();
+        hide_real(hwnd, wr, cfg.hide_alpha);
+        f.t0 = now_ms();
+        f.phase = Phase::Fly;
+        let _ = now;
+        true
+    }
+
+    unsafe fn update_thumb(thumb: isize, src: RECT, w: i32, h: i32, opacity: u8) {
+        let props = DWM_THUMBNAIL_PROPERTIES {
+            dwFlags: DWM_TNP_RECTDESTINATION
+                | DWM_TNP_RECTSOURCE
+                | DWM_TNP_VISIBLE
+                | DWM_TNP_OPACITY
+                | DWM_TNP_SOURCECLIENTAREAONLY,
+            rcDestination: RECT { left: 0, top: 0, right: w, bottom: h },
+            rcSource: src,
+            opacity,
+            fVisible: TRUE,
+            fSourceClientAreaOnly: FALSE,
+        };
+        let _ = DwmUpdateThumbnailProperties(thumb, &props);
+    }
+
+    unsafe fn set_overlay_rect(f: &Flight, l: f64, t: f64, r: f64, b: f64, opacity: u8) {
+        let (l, t, r, b) = (l.round() as i32, t.round() as i32, r.round() as i32, b.round() as i32);
+        let (w, h) = ((r - l).max(1), (b - t).max(1));
+        let _ = SetWindowPos(
+            f.overlay,
+            None,
+            l,
+            t,
+            w,
+            h,
+            SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER,
+        );
+        Self::update_thumb(f.thumb, f.src, w, h, opacity);
+    }
+
+    fn step_flight(&mut self) {
+        unsafe {
+            let _ = DwmFlush(); // pace to the display
+            let now = now_ms();
+            let alpha = self.cfg.hide_alpha;
+            let slow = self.cfg.slow;
+            let phase = self.flight.as_ref().unwrap().phase;
+
+            if phase == Phase::Prep {
+                if now < self.flight.as_ref().unwrap().start_at {
+                    return;
+                }
+                if !self.start_flight(now) {
+                    self.abort_flight();
+                }
+                return;
+            }
+
+            let f = self.flight.as_mut().unwrap();
+            if !IsWindow(Some(f.hwnd)).as_bool() || now - f.t0 > 5000.0 {
+                self.abort_flight();
+                return;
+            }
+            match f.phase {
+                Phase::Fly => {
+                    let t = ((now - f.t0) / f.ms).min(1.0);
+                    // starts at the flick's speed and eases into the landing;
+                    // the downward flick keeps its speed so it hits the edge hard
+                    let p = if f.kind == Kind::BumpDown { t } else { 1.0 - (1.0 - t).powi(2) };
+                    Self::set_overlay_rect(
+                        f,
+                        lerp(f.s.l as f64, f.e.l as f64, p),
+                        lerp(f.s.t as f64, f.e.t as f64, p),
+                        lerp(f.s.r as f64, f.e.r as f64, p),
+                        lerp(f.s.b as f64, f.e.b as f64, p),
+                        255,
+                    );
+                    if t >= 1.0 {
+                        if f.kind == Kind::BumpDown {
+                            f.phase = Phase::Suck;
+                            f.t0 = now;
+                            f.ms = 130.0 * slow;
+                        } else {
+                            Self::land(f, alpha);
+                            f.phase = Phase::Settle;
+                            f.frames_left = 6;
+                        }
+                    }
+                }
+                Phase::Suck => {
+                    // minimize: shrink and fade toward the taskbar edge
+                    let t = ((now - f.t0) / f.ms).min(1.0);
+                    let p = t * t;
+                    let (cx, cy) = f.suck_to;
+                    let sc = lerp(1.0, 0.2, p);
+                    let (w, h) = (f.e.w() as f64 * sc, f.e.h() as f64 * sc);
+                    let (mx, my) = (
+                        lerp((f.e.l + f.e.r) as f64 / 2.0, cx, p),
+                        lerp((f.e.t + f.e.b) as f64 / 2.0, cy, p),
+                    );
+                    Self::set_overlay_rect(
+                        f,
+                        mx - w / 2.0,
+                        my - h / 2.0,
+                        mx + w / 2.0,
+                        my + h / 2.0,
+                        (255.0 * (1.0 - p)) as u8,
+                    );
+                    if t >= 1.0 {
+                        Self::land(f, alpha);
+                        f.phase = Phase::Settle;
+                        f.frames_left = 2;
+                    }
+                }
+                Phase::Settle => {
+                    f.frames_left -= 1;
+                    if f.frames_left <= 0 {
+                        let f = self.flight.take().unwrap();
+                        Self::cleanup(&f);
+                    }
+                }
+                Phase::Prep => {}
+            }
+        }
+    }
+
+    /// The flight is over: put the real window into its final state (once).
+    unsafe fn land(f: &Flight, alpha: bool) {
+        let hwnd = f.hwnd;
+        // un-hide first, then place: placement works on the parked window either way
+        match f.kind {
+            Kind::BumpDown => {
+                place_final(hwnd, SW_SHOWMINNOACTIVE, f.restore, alpha);
+                unhide_real(hwnd);
+            }
+            _ if f.scale => {
+                place_final(hwnd, SW_SHOWMAXIMIZED, f.restore, alpha);
+                unhide_real_keep_pos(hwnd);
+            }
+            _ => {
+                // not maximizable: just move it to where it flew to
+                let target = f.e;
+                let (il, it) = (f.vr.l - f.wr.l, f.vr.t - f.wr.t);
+                unhide_real(hwnd);
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    target.l - il,
+                    target.t - it,
+                    0,
+                    0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+    }
+}
+
+/// After `place_final` the window already sits where it belongs: only undo the hiding.
+unsafe fn unhide_real_keep_pos(hwnd: HWND) {
+    let entry = PARKED.lock().ok().and_then(|mut p| {
+        let i = p.iter().position(|e| e.0 == hwnd.0 as isize)?;
+        Some(p.remove(i))
+    });
+    if let Some((_, _, ex)) = entry {
+        if ex >= 0 {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex);
+        }
+    }
+}
+
+// ============================================================================
+//  Entry point
+// ============================================================================
+fn main() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+
+        // single instance
+        let mutex = CreateMutexW(None, true, w!("Local\\FlickWindowsRustSingleInstance"));
+        if mutex.is_err() || GetLastError() == ERROR_ALREADY_EXISTS {
+            return;
+        }
+
+        std::panic::set_hook(Box::new(|info| {
+            log(&format!("panic: {info}"));
+            restore_all_parked();
+        }));
+
+        let _ = timeBeginPeriod(1);
+        let cfg = load_cfg();
+        let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+
+        // window classes: tray message window + transparent overlay
+        let tray_cls = WNDCLASSW {
+            lpfnWndProc: Some(tray_proc),
+            hInstance: hinst,
+            lpszClassName: w!("FlickTray"),
+            ..zeroed()
+        };
+        RegisterClassW(&tray_cls);
+        let ov_cls = WNDCLASSW {
+            lpfnWndProc: Some(overlay_proc),
+            hInstance: hinst,
+            lpszClassName: w!("FlickOverlay"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            ..zeroed()
+        };
+        RegisterClassW(&ov_cls);
+
+        let tray = CreateWindowExW(
+            WINDOW_EX_STYLE(0),
+            w!("FlickTray"),
+            w!("Flick Windows"),
+            WINDOW_STYLE(0),
+            0,
+            0,
+            0,
+            0,
+            Some(HWND_MESSAGE),
+            None,
+            Some(hinst),
+            None,
+        )
+        .unwrap();
+
+        // red star (on) and grey star (off) at the tray's icon size
+        let isize_px = GetSystemMetrics(SM_CXSMICON).max(16);
+        let on = make_star_icon(isize_px, (0xE5, 0x1C, 0x23));
+        let off = make_star_icon(isize_px, (0x8A, 0x8A, 0x8A));
+        ICON_ON.store(on.0 as isize, Ordering::Relaxed);
+        ICON_OFF.store(off.0 as isize, Ordering::Relaxed);
+        let nid = tray_data(tray, on, "Flick Windows: on");
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+        let mut app = App {
+            cfg,
+            was_down: false,
+            drag: None,
+            flight: None,
+            overlay_inst: hinst,
+            swap: GetSystemMetrics(SM_SWAPBUTTON) != 0,
+        };
+
+        'outer: loop {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    break 'outer;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if QUIT.load(Ordering::Relaxed) {
+                break;
+            }
+            let animating = app.step();
+            if !animating {
+                // sleep until input or the next poll, whichever comes first
+                let _ = windows::Win32::UI::WindowsAndMessaging::MsgWaitForMultipleObjectsEx(
+                    None,
+                    app.polling_wait_ms(),
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+            }
+        }
+
+        app.abort_flight();
+        restore_all_parked();
+        let nid = tray_data(tray, on, "");
+        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+        let _ = DestroyIcon(on);
+        let _ = DestroyIcon(off);
+        let _ = timeEndPeriod(1);
+    }
+}

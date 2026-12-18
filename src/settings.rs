@@ -1,0 +1,485 @@
+//! The settings window: every module and option with an on/off switch. Opens from the tray icon,
+//! from the "AWM" Start-menu shortcut (a second launch of awm.exe), or from AWM's own Start.
+//! It blooms open from its centre and folds back when closed, like the other AWM cards.
+use std::cell::{Cell, RefCell};
+use std::ffi::c_void;
+use std::mem::zeroed;
+use std::sync::atomic::Ordering;
+
+use windows::core::w;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::canvas::*;
+use crate::config;
+use crate::util::*;
+
+const BG: Col = c(32, 32, 32);
+const CARD: Col = c(44, 44, 44);
+const BORDER: Col = c(74, 74, 74);
+const TEXT: Col = c(242, 242, 242);
+const DIM: Col = c(150, 150, 150);
+const ON: Col = c(236, 236, 236);
+const RED: Col = c(229, 28, 35);
+
+const W: f64 = 440.0;
+const PAD: f64 = 20.0;
+const ROW_H: f64 = 60.0;
+const ROW_GAP: f64 = 8.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Key {
+    Flick,
+    Taskbar,
+    Start,
+    EzImage,
+    EzFiles,
+    EzExpire,
+    EzPause,
+    Previews,
+    Progress,
+    Autostart,
+    NativeHidden,
+}
+
+struct Row {
+    key: Key,
+    title: &'static str,
+    desc: &'static str,
+    /// only matters while the taskbar module is on
+    needs_taskbar: bool,
+}
+
+const MODULES: &[Row] = &[
+    Row { key: Key::Taskbar, title: "Taskbar", desc: "AWM's taskbars in place of the Windows ones", needs_taskbar: false },
+    Row { key: Key::Flick, title: "Flick windows", desc: "Throw windows to move, maximise or minimise them", needs_taskbar: false },
+    Row { key: Key::Start, title: "Start", desc: "Windows key and Start button open AWM's Start", needs_taskbar: false },
+    Row { key: Key::EzImage, title: "EZ Image", desc: "Keeps copied images, and a snip button on the taskbar", needs_taskbar: false },
+];
+const TASKBAR_OPTS: &[Row] = &[
+    Row { key: Key::Previews, title: "Window previews", desc: "Live previews when you hover an app on the taskbar", needs_taskbar: true },
+    Row { key: Key::Progress, title: "Progress bars", desc: "Downloads show their progress on the app's underline", needs_taskbar: true },
+    Row { key: Key::NativeHidden, title: "Hide the Windows taskbars", desc: "Keep them out of the way while AWM's are on", needs_taskbar: true },
+];
+const EZ_OPTS: &[Row] = &[
+    Row { key: Key::EzFiles, title: "Keep copied image files", desc: "Copying a .png or .jpg in Explorer adds it too", needs_taskbar: false },
+    Row { key: Key::EzExpire, title: "Delete after 60 minutes", desc: "Counted from each image's last edit; pinned ones stay", needs_taskbar: false },
+    Row { key: Key::EzPause, title: "Pause", desc: "Don't keep copied images for now", needs_taskbar: false },
+];
+const GENERAL: &[Row] = &[Row { key: Key::Autostart, title: "Start with Windows", desc: "Open AWM when you sign in", needs_taskbar: false }];
+
+fn sections() -> [(&'static str, &'static [Row]); 4] {
+    [("MODULES", MODULES), ("TASKBAR", TASKBAR_OPTS), ("EZ IMAGE", EZ_OPTS), ("GENERAL", GENERAL)]
+}
+
+fn get(k: Key) -> bool {
+    match k {
+        Key::Flick => crate::flick::ENABLED.load(Ordering::Relaxed),
+        Key::Taskbar => crate::taskbar::menu_state().enabled,
+        Key::Start => crate::start::ENABLED.load(Ordering::Relaxed),
+        Key::EzImage => crate::ezimage::ENABLED.load(Ordering::Relaxed),
+        Key::EzFiles => crate::ezimage::FILES.load(Ordering::Relaxed),
+        Key::EzExpire => crate::ezimage::EXPIRE_MIN.load(Ordering::Relaxed) > 0,
+        Key::EzPause => crate::ezimage::PAUSED.load(Ordering::Relaxed),
+        Key::Previews => crate::hovercard::PREVIEWS.load(Ordering::Relaxed),
+        Key::Progress => crate::progress::running(),
+        Key::Autostart => crate::startup::is_enabled(),
+        Key::NativeHidden => crate::taskbar::menu_state().native_hidden,
+    }
+}
+
+fn toggle(k: Key) {
+    let on = !get(k);
+    let b = |v: bool| if v { "true" } else { "false" };
+    match k {
+        Key::Flick => {
+            crate::flick::ENABLED.store(on, Ordering::Relaxed);
+            config::ini_set("flick", b(on));
+        }
+        Key::Taskbar => crate::taskbar::command(crate::taskbar::ID_TOGGLE),
+        Key::NativeHidden => crate::taskbar::command(crate::taskbar::ID_NATIVE),
+        Key::Start => {
+            crate::start::ENABLED.store(on, Ordering::Relaxed);
+            config::ini_set("start_menu", b(on));
+        }
+        Key::EzFiles => {
+            crate::ezimage::FILES.store(on, Ordering::Relaxed);
+            config::ini_set("ez_files", b(on));
+        }
+        Key::EzExpire => {
+            let m = if on { 60 } else { 0 };
+            crate::ezimage::EXPIRE_MIN.store(m, Ordering::Relaxed);
+            config::ini_set("ez_expire_min", &m.to_string());
+        }
+        Key::EzPause => crate::ezimage::set_paused(on),
+        Key::EzImage => {
+            crate::ezimage::ENABLED.store(on, Ordering::Relaxed);
+            config::ini_set("ez_image", b(on));
+            crate::taskbar::ez_changed();
+        }
+        Key::Previews => {
+            crate::hovercard::PREVIEWS.store(on, Ordering::Relaxed);
+            config::ini_set("previews", b(on));
+        }
+        Key::Progress => {
+            if on {
+                crate::progress::start();
+            } else {
+                crate::progress::stop();
+            }
+            config::ini_set("progress", b(on));
+        }
+        Key::Autostart => {
+            crate::startup::set(on);
+            config::ini_set("autostart", b(on));
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hot {
+    Row(Key),
+    Close,
+}
+
+struct Set {
+    hwnd: HWND,
+    scale: f64,
+    back: Back,
+    w: i32,
+    h: i32,
+    hits: Vec<(R, Hot)>,
+    hover: Option<Hot>,
+    last: Option<Hot>,
+    hov: [f32; 5],
+    sw: Vec<(Key, f32)>, // each switch's knob position, gliding to its state
+    t: f64,
+    drag: Option<(i32, i32)>, // header drag: pointer offset from the window's corner
+    f_big: isize,
+    f_med: isize,
+    f_small: isize,
+    f_label: isize,
+}
+
+thread_local! {
+    static SET: RefCell<Option<Set>> = const { RefCell::new(None) };
+    static INST: Cell<isize> = const { Cell::new(0) };
+}
+
+pub fn init(inst: HINSTANCE) {
+    unsafe {
+        INST.with(|i| i.set(inst.0 as isize));
+        let icon = crate::tray::star_icon(32);
+        let cls = WNDCLASSW {
+            lpfnWndProc: Some(proc_),
+            hInstance: inst,
+            lpszClassName: w!("AWMSettings"),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            hIcon: icon,
+            hbrBackground: CreateSolidBrush(colorref(BG)),
+            ..zeroed()
+        };
+        RegisterClassW(&cls);
+    }
+}
+
+fn height_dip() -> f64 {
+    let rows: usize = sections().iter().map(|s| s.1.len()).sum();
+    let secs = sections().len() as f64;
+    76.0 + secs * 30.0 + rows as f64 * (ROW_H + ROW_GAP) + 34.0
+}
+
+/// Open the settings (or bring them to the front if they are open).
+pub fn open() {
+    unsafe {
+        if let Some(h) = SET.with(|s| s.borrow().as_ref().map(|x| x.hwnd)) {
+            if !crate::popfx::closing(h) {
+                let _ = SetForegroundWindow(h);
+                return;
+            }
+        }
+        let inst = HINSTANCE(INST.with(|i| i.get()) as *mut c_void);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let mons = monitors();
+        let mi = best_monitor(&mons, R { l: pt.x, t: pt.y, r: pt.x + 1, b: pt.y + 1 });
+        let (mon, dpi) = mons.get(mi).map(|m| (m.work, m.dpi)).unwrap_or((R { l: 0, t: 0, r: 1920, b: 1040 }, 96));
+        let scale = dpi.max(96) as f64 / 96.0;
+        let (w, h) = ((W * scale).round() as i32, (height_dip() * scale).round() as i32);
+        let x = mon.l + (mon.w() - w) / 2;
+        let y = (mon.t + (mon.h() - h) / 2).max(mon.t);
+        let Ok(hwnd) = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, w!("AWMSettings"), w!("AWM settings"), WS_POPUP, x, y, w, h, None, None, Some(inst), None) else {
+            return;
+        };
+        let big = crate::tray::star_icon(32);
+        let small = crate::tray::star_icon(16);
+        SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_BIG as usize)), Some(LPARAM(big.0 as isize)));
+        SendMessageW(hwnd, WM_SETICON, Some(WPARAM(ICON_SMALL as usize)), Some(LPARAM(small.0 as isize)));
+        let px = |v: f64| (v * scale).round() as i32;
+        let sw = sections().iter().flat_map(|s| s.1.iter()).map(|r| (r.key, if get(r.key) { 1.0 } else { 0.0 })).collect();
+        SET.with(|s| {
+            *s.borrow_mut() = Some(Set {
+                hwnd,
+                scale,
+                back: Back::new(w, h),
+                w,
+                h,
+                hits: Vec::new(),
+                hover: None,
+                last: None,
+                hov: [0.0; 5],
+                sw,
+                t: 0.0,
+                drag: None,
+                f_big: make_font(px(22.0), 700),
+                f_med: make_font(px(14.0), 600),
+                f_small: make_font(px(12.0), 400),
+                f_label: make_font(px(11.0), 700),
+            })
+        });
+        crate::popfx::bloom(hwnd, (x, y), (w as f32 / 2.0, h as f32 / 2.0));
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
+fn mix(a: Col, b: Col, t: f32) -> Col {
+    let ch = |sh: u32| {
+        let (x, y) = (((a >> sh) & 255) as f32, ((b >> sh) & 255) as f32);
+        ((x + (y - x) * t.clamp(0.0, 1.0)).round() as u32) << sh
+    };
+    ch(16) | ch(8) | ch(0)
+}
+
+unsafe fn paint(p: &mut Set) {
+    let s = p.scale as f32;
+    let d = |v: f64| (v * p.scale).round() as i32;
+    let now = now_ms();
+    let dt = if p.t == 0.0 { 16.0 } else { (now - p.t).clamp(0.0, 50.0) } as f32;
+    p.t = now;
+    let k = |tau: f32| 1.0 - (-dt / tau).exp();
+    let mut busy = false;
+    let cv = p.back.canvas();
+    let dc = p.back.dc;
+    cv.fill(R { l: 0, t: 0, r: p.w, b: p.h }, BORDER);
+    cv.rrect(R { l: 1, t: 1, r: p.w - 1, b: p.h - 1 }, ((crate::popfx::RADIUS * p.scale) as f32 - 1.0).max(0.0), BG, 1.0);
+    p.hits.clear();
+    let pad = d(PAD);
+
+    // header: the red star, the name, and a close button
+    let (sx, sy, sr) = ((pad + d(14.0)) as f32, d(38.0) as f32, 15.0 * s);
+    let star: Vec<(f32, f32)> = (0..10)
+        .map(|i| {
+            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+            let r = if i % 2 == 0 { sr } else { sr * 0.382 };
+            (sx + r * a.cos(), sy + r * a.sin())
+        })
+        .collect();
+    cv.poly(&star, RED, 1.0);
+    let tx = pad + d(38.0);
+    text(dc, p.f_big, "AWM", R { l: tx, t: d(18.0), r: p.w - d(60.0), b: d(42.0) }, TEXT, DT_LEFT | DT_BOTTOM | DT_SINGLELINE);
+    text(dc, p.f_small, "Arch's Windows Mods", R { l: tx, t: d(42.0), r: p.w - d(60.0), b: d(60.0) }, DIM, DT_LEFT | DT_TOP | DT_SINGLELINE);
+    let close = R { l: p.w - pad - d(28.0), t: d(16.0), r: p.w - pad + d(4.0), b: d(48.0) };
+    let (cx, cy, cr) = ((close.l + close.r) as f32 / 2.0, (close.t + close.b) as f32 / 2.0, 5.5 * s);
+    cv.line(cx - cr, cy - cr, cx + cr, cy + cr, 1.6 * s, TEXT, 1.0);
+    cv.line(cx - cr, cy + cr, cx + cr, cy - cr, 1.6 * s, TEXT, 1.0);
+    p.hits.push((close, Hot::Close));
+
+    let tb_on = get(Key::Taskbar);
+    let mut y = d(76.0);
+    for (label, rows) in sections() {
+        text(dc, p.f_label, label, R { l: pad + d(4.0), t: y, r: p.w - pad, b: y + d(22.0) }, DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        y += d(30.0);
+        for row in rows {
+            let r = R { l: pad, t: y, r: p.w - pad, b: y + d(ROW_H) };
+            cv.rrect(r, 8.0 * s, CARD, 1.0);
+            let on = get(row.key);
+            // options that only matter with the taskbar on fade back while it is off
+            let fade = if row.needs_taskbar && !tb_on { 0.45 } else { 1.0 };
+            let tcol = mix(BG, TEXT, fade);
+            let dcol = mix(BG, DIM, fade);
+            let sw_w = d(42.0);
+            let tr = r.r - d(14.0) - sw_w - d(12.0);
+            text(dc, p.f_med, row.title, R { l: r.l + d(14.0), t: r.t + d(9.0), r: tr, b: r.t + d(30.0) }, tcol, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(dc, p.f_small, row.desc, R { l: r.l + d(14.0), t: r.t + d(32.0), r: tr, b: r.b - d(8.0) }, dcol, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+            // the switch: its knob glides, the track brightens as it turns on
+            let target = if on { 1.0 } else { 0.0 };
+            let v = match p.sw.iter_mut().find(|x| x.0 == row.key) {
+                Some(x) => {
+                    x.1 += (target - x.1) * k(55.0);
+                    if (target - x.1).abs() < 0.01 {
+                        x.1 = target;
+                    } else {
+                        busy = true;
+                    }
+                    x.1
+                }
+                None => target,
+            };
+            let sh = d(22.0);
+            let sl = r.r - d(14.0) - sw_w;
+            let scy = (r.t + r.b) / 2;
+            let track = R { l: sl, t: scy - sh / 2, r: sl + sw_w, b: scy + sh / 2 };
+            cv.rrect(track, sh as f32 / 2.0, mix(BG, mix(c(78, 78, 78), ON, v), fade), 1.0);
+            let kx = sl as f32 + sh as f32 / 2.0 + v * (sw_w - sh) as f32;
+            cv.disc(kx, scy as f32, sh as f32 / 2.0 - 3.0 * s, mix(BG, mix(c(196, 196, 196), c(36, 36, 36), v), fade), 1.0);
+            p.hits.push((r, Hot::Row(row.key)));
+            y += d(ROW_H + ROW_GAP);
+        }
+    }
+    text(dc, p.f_small, "Changes apply straight away and are saved.", R { l: pad, t: y, r: p.w - pad, b: y + d(22.0) }, c(110, 110, 110), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    // the gliding hover highlight
+    match p.hover.or(p.last).and_then(|h| p.hits.iter().find(|x| x.1 == h)).map(|x| x.0) {
+        Some(r) => {
+            let t = [r.l as f32, r.t as f32, r.r as f32, r.b as f32];
+            if p.hov[4] < 0.02 {
+                p.hov[..4].copy_from_slice(&t);
+            } else {
+                for i in 0..4 {
+                    p.hov[i] += (t[i] - p.hov[i]) * k(45.0);
+                    if (t[i] - p.hov[i]).abs() < 0.4 {
+                        p.hov[i] = t[i];
+                    } else {
+                        busy = true;
+                    }
+                }
+            }
+            let want = if p.hover.is_some() { 1.0 } else { 0.0 };
+            p.hov[4] += (want - p.hov[4]) * k(60.0);
+            if (want - p.hov[4]).abs() < 0.01 {
+                p.hov[4] = want;
+            } else {
+                busy = true;
+            }
+        }
+        None => p.hov[4] = 0.0,
+    }
+    if p.hov[4] > 0.0 {
+        let h = p.hov;
+        cv.rrect(R { l: h[0].round() as i32, t: h[1].round() as i32, r: h[2].round() as i32, b: h[3].round() as i32 }, 8.0 * s, c(255, 255, 255), 0.06 * h[4]);
+    }
+    if busy {
+        SetTimer(Some(p.hwnd), 2, 15, None);
+    }
+    crate::popfx::present(p.hwnd, &p.back, p.scale);
+}
+
+fn with_set<T>(f: impl FnOnce(&mut Set) -> T) -> Option<T> {
+    SET.with(|s| s.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(f)))
+}
+
+fn redraw() {
+    with_set(|p| unsafe { paint(p) });
+}
+
+fn xy(lp: LPARAM) -> (i32, i32) {
+    ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
+}
+
+unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if crate::popfx::closing(hwnd) && matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONUP | WM_KEYDOWN | WM_MOUSEMOVE) {
+        return LRESULT(0);
+    }
+    match msg {
+        WM_ERASEBKGND => DefWindowProcW(hwnd, msg, wp, lp),
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            redraw();
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            let _ = KillTimer(Some(hwnd), wp.0);
+            redraw();
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wp.0 == 0x1B {
+                crate::popfx::dismiss(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = xy(lp);
+            let moving = with_set(|p| {
+                if let Some((ox, oy)) = p.drag {
+                    let mut pt = POINT::default();
+                    let _ = GetCursorPos(&mut pt);
+                    crate::popfx::moved(p.hwnd, (pt.x - ox, pt.y - oy));
+                    return true;
+                }
+                let h = p.hits.iter().find(|h| h.0.contains(x, y)).map(|h| h.1);
+                if h != p.hover {
+                    p.hover = h;
+                    if h.is_some() {
+                        p.last = h;
+                    }
+                    let mut tme = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: p.hwnd, dwHoverTime: 0 };
+                    let _ = TrackMouseEvent(&mut tme);
+                }
+                false
+            })
+            .unwrap_or(false);
+            if !moving {
+                redraw();
+            }
+            LRESULT(0)
+        }
+        0x02A3 => {
+            // WM_MOUSELEAVE
+            with_set(|p| p.hover = None);
+            redraw();
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = xy(lp);
+            let hit = with_set(|p| p.hits.iter().find(|h| h.0.contains(x, y)).map(|h| h.1)).flatten();
+            match hit {
+                Some(Hot::Close) => crate::popfx::dismiss(hwnd),
+                Some(Hot::Row(k)) => {
+                    toggle(k);
+                    redraw();
+                }
+                None => {
+                    // anywhere else drags the window
+                    with_set(|p| {
+                        let mut wr = RECT::default();
+                        let _ = GetWindowRect(p.hwnd, &mut wr);
+                        let mut pt = POINT::default();
+                        let _ = GetCursorPos(&mut pt);
+                        p.drag = Some((pt.x - wr.left, pt.y - wr.top));
+                        SetCapture(p.hwnd);
+                    });
+                }
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            with_set(|p| {
+                if p.drag.take().is_some() {
+                    let _ = ReleaseCapture();
+                }
+            });
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            crate::popfx::forget(hwnd);
+            let p = SET.with(|s| s.try_borrow_mut().ok().and_then(|mut b| b.take()));
+            if let Some(mut p) = p {
+                p.back.free();
+                for f in [p.f_big, p.f_med, p.f_small, p.f_label] {
+                    let _ = DeleteObject(HGDIOBJ(f as *mut c_void));
+                }
+            }
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+use std::mem::size_of;
+use windows::Win32::UI::Input::KeyboardAndMouse::{TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT};

@@ -465,7 +465,8 @@ unsafe extern "system" fn label_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             FillRect(hdc, &rc, br);
             let _ = DeleteObject(br.into());
             SNIP.with(|s| {
-                if let Some(s) = s.borrow().as_ref() {
+                // nothing to write yet: DrawTextW must never get an empty buffer (it reads it anyway)
+                if let Some(s) = s.borrow().as_ref().filter(|s| !s.label_text.is_empty()) {
                     let of = SelectObject(hdc, s.font.into());
                     SetBkMode(hdc, TRANSPARENT);
                     SetTextColor(hdc, COLORREF(0x00ffffff));

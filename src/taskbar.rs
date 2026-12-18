@@ -3361,6 +3361,8 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             kick();
         } else if wp.0 == usize::MAX - 1 {
             mark_launching("C:\\Windows\\System32\\notepad.exe"); // an unpinned app, not started
+        } else if wp.0 == usize::MAX - 6 {
+            crate::ezimage::snip();
         } else if wp.0 == usize::MAX - 5 {
             crate::ezedit::open_test();
         } else if wp.0 == usize::MAX - 4 {

@@ -77,6 +77,10 @@ enum Act {
     Tray(isize, u32),
     /// switch to the sound output at this place in the list
     Output(usize),
+    /// Wi-Fi on or off
+    Wifi,
+    /// the Wi-Fi network at this place in the list: join it, or leave it if it is the current one
+    Join(usize),
 }
 
 struct Widget {
@@ -184,6 +188,35 @@ pub fn close() {
     }
 }
 
+/// The network menu's Wi-Fi list: how many networks it shows, and its rows' height (dip).
+const WIFI_ROWS: i32 = 5;
+const WIFI_ROW_H: i32 = 38;
+
+/// The height (dip) the Wi-Fi list adds to the network menu: none on a PC without Wi-Fi.
+fn wifi_list_h() -> i32 {
+    if crate::sysinfo::net().wifi_present {
+        24 + WIFI_ROWS * WIFI_ROW_H + 8
+    } else {
+        0
+    }
+}
+
+thread_local! {
+    /// the Wi-Fi switch as just set (Windows takes a moment to report it): (on, when)
+    static WIFI_WANT: Cell<Option<(bool, f64)>> = const { Cell::new(None) };
+    /// the switch's knob, gliding to its state
+    static WIFI_KNOB: Cell<f32> = const { Cell::new(-1.0) };
+}
+
+/// Wi-Fi as the switch shows it: as just set for a few seconds (Windows takes a moment to
+/// report the change), then as Windows has it.
+fn wifi_shown_on(net: &crate::sysinfo::Net) -> bool {
+    match WIFI_WANT.with(|w| w.get()) {
+        Some((on, t)) if now_ms() - t < 4000.0 && on != net.wifi_on => on,
+        _ => net.wifi_on,
+    }
+}
+
 /// The volume menu, in dip: (outputs list top, row height, settings link top, height).
 fn volume_layout() -> (i32, i32, i32, i32) {
     let n = crate::sysinfo::outputs().len() as i32;
@@ -198,7 +231,7 @@ fn volume_layout() -> (i32, i32, i32, i32) {
 
 fn size_dip(kind: Kind, n_icons: usize) -> (i32, i32) {
     match kind {
-        Kind::Network => (320, if crate::sysinfo::vpn_installed() { 296 } else { 110 }),
+        Kind::Network => (320, if crate::sysinfo::vpn_installed() { 296 } else { 110 } + wifi_list_h()),
         Kind::Volume => (300, volume_layout().3),
         Kind::Panel => (332, 262),
         Kind::Menu => (0, 0),
@@ -216,6 +249,10 @@ pub unsafe fn open(kind: Kind, anchor: R, edge: Edge, scale: f64, icons: Vec<Tra
     close();
     if kind == Kind::Volume {
         crate::sysinfo::read_outputs();
+    }
+    if kind == Kind::Network {
+        crate::sysinfo::wifi_scan();
+        WIFI_KNOB.with(|k| k.set(-1.0));
     }
     let inst = HINSTANCE(INST.with(|i| i.get()) as *mut c_void);
     let (wd, hd) = size_dip(kind, icons.len());
@@ -546,13 +583,79 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
                 cv.wifi((pad + d(18.0)) as f32, cy as f32, d(34.0) as f32, 0, DIM, c(70, 70, 70), true);
             }
             let tx = pad + d(48.0);
-            text(dc, p.f_med, &title, R { l: tx, t: cy - d(20.0), r: p.w - pad, b: cy }, TEXT, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
-            text(dc, p.f_small, &sub, R { l: tx, t: cy, r: p.w - pad, b: cy + d(20.0) }, DIM, DT_LEFT | DT_TOP | DT_SINGLELINE);
+            let tr = if net.wifi_present { p.w - pad - d(60.0) } else { p.w - pad };
+            text(dc, p.f_med, &title, R { l: tx, t: cy - d(20.0), r: tr, b: cy }, TEXT, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(dc, p.f_small, &sub, R { l: tx, t: cy, r: tr, b: cy + d(20.0) }, DIM, DT_LEFT | DT_TOP | DT_SINGLELINE);
+            // Wi-Fi: its switch, and the networks in range
+            let wl = wifi_list_h();
+            if net.wifi_present {
+                let on = wifi_shown_on(&net);
+                let target = if on { 1.0 } else { 0.0 };
+                let kv = WIFI_KNOB.with(|k| {
+                    let mut v = k.get();
+                    v = if v < 0.0 { target } else { v + (target - v) * 0.3 };
+                    if (target - v).abs() < 0.01 {
+                        v = target;
+                    } else {
+                        busy = true;
+                    }
+                    k.set(v);
+                    v
+                });
+                let (sw, sh) = (d(40.0), d(22.0));
+                let sr = R { l: p.w - pad - sw - d(4.0), t: cy - sh / 2, r: p.w - pad - d(4.0), b: cy + sh / 2 };
+                let mixc = |a: Col, b: Col, t: f32| {
+                    let ch = |s: u32| ((((a >> s) & 255) as f32 + (((b >> s) & 255) as f32 - ((a >> s) & 255) as f32) * t).round() as u32) << s;
+                    ch(16) | ch(8) | ch(0)
+                };
+                cv.rrect(sr, sh as f32 / 2.0, mixc(c(78, 78, 78), ON, kv), 1.0);
+                let kx = sr.l as f32 + sh as f32 / 2.0 + kv * (sw - sh) as f32;
+                cv.disc(kx, cy as f32, sh as f32 / 2.0 - 3.0 * s, mixc(c(196, 196, 196), c(36, 36, 36), kv), 1.0);
+                p.widgets.push(Widget { r: R { l: sr.l - d(6.0), t: sr.t - d(6.0), r: sr.r + d(4.0), b: sr.b + d(6.0) }, act: Act::Wifi });
+                let lt = d(64.0);
+                text(dc, p.f_small, "Wi-Fi networks", R { l: pad + d(4.0), t: lt, r: p.w - pad, b: lt + d(20.0) }, DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                let top = lt + d(24.0);
+                if !on {
+                    text(dc, p.f_small, "Wi-Fi is off", R { l: pad, t: top, r: p.w - pad, b: top + d(WIFI_ROW_H as f32) }, DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                } else if net.networks.is_empty() {
+                    text(dc, p.f_small, "Looking for networks\u{2026}", R { l: pad, t: top, r: p.w - pad, b: top + d(WIFI_ROW_H as f32) }, DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                }
+                if on {
+                    for (i, n) in net.networks.iter().take(WIFI_ROWS as usize).enumerate() {
+                        let t = top + i as i32 * d(WIFI_ROW_H as f32);
+                        let r = R { l: pad, t, r: p.w - pad, b: t + d(WIFI_ROW_H as f32 - 2.0) };
+                        let idx = p.widgets.len();
+                        let hot = is_hot(idx);
+                        if n.connected {
+                            cv.rrect(r, d(6.0) as f32, CARD, 1.0);
+                        } else if hot {
+                            cv.rrect(r, d(6.0) as f32, CARD_HOT, 1.0);
+                        }
+                        let rc = (r.t + r.b) / 2;
+                        let lvl = if n.signal > 75 { 3 } else if n.signal > 45 { 2 } else { 1 };
+                        cv.wifi((r.l + d(18.0)) as f32, rc as f32, d(22.0) as f32, lvl, TEXT, c(90, 90, 90), false);
+                        let what = if n.connected {
+                            if hot { "Disconnect" } else { "Connected" }
+                        } else if !n.profile.is_empty() {
+                            if hot { "Connect" } else { "Saved" }
+                        } else if n.secured {
+                            "Secured"
+                        } else {
+                            "Open"
+                        };
+                        let nx = r.l + d(40.0);
+                        text(dc, p.f_med, &n.ssid, R { l: nx, t: r.t + d(2.0), r: r.r - d(8.0), b: rc + d(1.0) }, TEXT, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        text(dc, p.f_small, what, R { l: nx, t: rc + d(1.0), r: r.r - d(8.0), b: r.b - d(2.0) }, DIM, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        p.widgets.push(Widget { r, act: Act::Join(i) });
+                    }
+                }
+            }
+            let wl = d(wl as f32);
             // the VPN (Mullvad, when it is installed): its own card, so it is clearly about the VPN
             // and not the internet connection
             let vpn = crate::sysinfo::vpn_installed();
             if vpn {
-            let card = R { l: pad, t: d(64.0), r: p.w - pad, b: d(240.0) };
+            let card = R { l: pad, t: d(64.0) + wl, r: p.w - pad, b: d(240.0) + wl };
             cv.rrect(card, d(8.0) as f32, CARD, 1.0);
             let v = &net.vpn;
             let hy = card.t + d(26.0);
@@ -611,7 +714,7 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
                 }
             }
             }
-            let bt = if vpn { d(250.0) } else { d(64.0) };
+            let bt = if vpn { d(250.0) } else { d(64.0) } + wl;
             let btn = R { l: pad, t: bt, r: p.w - pad, b: bt + d(34.0) };
             let idx = p.widgets.len();
             cv.rrect(btn, d(6.0) as f32, if is_hot(idx) { CARD_HOT } else { CARD }, 1.0);
@@ -1016,6 +1119,24 @@ unsafe extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         return LRESULT(0);
                     }
                     Act::Mute => sysinfo::toggle_mute(),
+                    Act::Wifi => {
+                        let on = wifi_shown_on(&sysinfo::net());
+                        WIFI_WANT.with(|w| w.set(Some((!on, now_ms()))));
+                        sysinfo::set_wifi(!on);
+                    }
+                    Act::Join(i) => {
+                        if let Some(n) = sysinfo::net().networks.get(i).cloned() {
+                            if n.connected {
+                                sysinfo::wifi_connect(None);
+                            } else if !n.profile.is_empty() {
+                                sysinfo::wifi_connect(Some(n.profile));
+                            } else {
+                                // a new network (it may want a password): Windows' own list
+                                sysinfo::open_uri("ms-availablenetworks:");
+                                dismiss_me(hwnd);
+                            }
+                        }
+                    }
                     Act::Output(i) => {
                         if let Some(o) = sysinfo::outputs().get(i).filter(|o| !o.default) {
                             sysinfo::set_default_output(&o.id);

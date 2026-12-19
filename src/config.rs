@@ -62,6 +62,8 @@ pub struct Cfg {
     pub ez_expire_min: u32,
     /// EZ Image doesn't keep copies for now.
     pub ez_paused: bool,
+    /// AWM switched off as a whole (everything back to normal Windows; the tray icon stays)
+    pub off: bool,
     /// Start with Windows (kept in the ini too, so it can be put back after a move).
     pub autostart: Option<bool>,
     /// Where to write the debug log (also AWM_LOG).
@@ -102,6 +104,7 @@ impl Default for Cfg {
             ez_max: 128,
             ez_expire_min: 0,
             ez_paused: false,
+            off: false,
             autostart: None,
             log: String::new(),
         }
@@ -151,6 +154,7 @@ impl Cfg {
             "ez_image" => self.ez_image = b,
             "ez_files" => self.ez_files = b,
             "ez_paused" => self.ez_paused = b,
+            "off" => self.off = b,
             "ez_max" => f.map(|x| self.ez_max = (x as u32).clamp(1, 1000)).unwrap_or(()),
             "ez_expire_min" => f.map(|x| self.ez_expire_min = x.max(0.0) as u32).unwrap_or(()),
             "autostart" => self.autostart = Some(b),

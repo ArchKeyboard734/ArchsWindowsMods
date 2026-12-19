@@ -268,7 +268,7 @@ impl App {
             return self.flight.is_some();
         }
         let down = self.lbutton_down();
-        let enabled = ENABLED.load(Ordering::Relaxed);
+        let enabled = ENABLED.load(Ordering::Relaxed) && !crate::util::awm_off();
         if self.drag.is_none() && down && !self.was_down && enabled {
             self.begin_drag();
         } else if self.drag.is_some() {

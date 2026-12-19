@@ -2,6 +2,9 @@
 
 One small Rust program for Windows 10/11: no installer, no runtime. It lives in the tray as a
 red star, and every part can be turned on or off in its Settings (right-click the star).
+To put Windows back to normal in one go, right-click the star and pick **Turn AWM off** (or
+switch off "AWM on" in Settings). The star turns grey and stays in the tray to turn it back on;
+AWM remembers it was off across restarts, and every module's own setting is kept.
 
 Download `awm.exe` from [Releases](../../releases) and run it.
 

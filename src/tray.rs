@@ -13,6 +13,11 @@ use crate::flick;
 use crate::taskbar;
 
 pub static QUIT: AtomicBool = AtomicBool::new(false);
+
+/// End AWM (as Exit does).
+pub fn quit() {
+    QUIT.store(true, Ordering::Relaxed);
+}
 static ICON: AtomicIsize = AtomicIsize::new(0);
 const WM_TRAY: u32 = WM_APP + 1;
 

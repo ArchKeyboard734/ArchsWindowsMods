@@ -7,6 +7,7 @@
 //! One tray icon (a red star) controls everything.
 #![windows_subsystem = "windows"]
 
+mod admin;
 mod canvas;
 mod config;
 mod ezedit;
@@ -62,6 +63,9 @@ fn main() {
             return;
         }
 
+        // replacing an AWM (switching "Run as administrator"): let it end first
+        admin::wait_for_handoff();
+
         // single instance
         let mutex = CreateMutexW(None, true, w!("Local\\AWMSingleInstance"));
         if mutex.is_err() || GetLastError() == ERROR_ALREADY_EXISTS {
@@ -100,6 +104,11 @@ fn main() {
         let _ = timeBeginPeriod(1);
         let cfg = config::load();
         let _ = util::LOG_PATH.set(cfg.log.clone());
+        // "Run as administrator": come back elevated (UAC asks; declined, AWM runs as it is)
+        admin::WANTED.store(cfg.admin, Ordering::Relaxed);
+        if admin::elevate_at_launch() {
+            return;
+        }
         util::OFF.store(cfg.off, Ordering::Relaxed); // switched off last time: starts off
         // drag and drop onto the taskbars
         let _ = windows::Win32::System::Ole::OleInitialize(None);
@@ -125,6 +134,9 @@ fn main() {
             traysvc::start();
         }
         let tray = tray::create(hinst);
+        if admin::elevated() {
+            admin::allow_messages(tray);
+        }
         sysinfo::init();
         quick::init(hinst);
         ezimage::ENABLED.store(cfg.ez_image, Ordering::Relaxed);

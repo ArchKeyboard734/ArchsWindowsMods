@@ -15,7 +15,9 @@ Download `awm.exe` from [Releases](../../releases) and run it.
   drag an empty spot to move it, right-click an empty spot for its menu and "Customise taskbar".
 - Pinned apps, open apps (white box for the active one, a line under the others), live window
   previews on hover, download progress on the app's underline, attention flashes.
-- Tray icons mirrored from the real notification area.
+- Tray icons mirrored from the real notification area (on Windows 11, where Explorer's tray is
+  XAML, AWM hosts the notification area itself and passes everything on to Explorer). Icons
+  Windows hides behind the arrow go in the bar's overflow popup.
 - Quick settings: media controls, EZ Image, network and volume, in any order (drag them).
   Pull the network or volume icon away from the bar for the quick-settings panel.
 - A big clock that fits the bar.
@@ -25,7 +27,8 @@ Download `awm.exe` from [Releases](../../releases) and run it.
 - up: fullscreen; down: minimised
 
 **Start** — the Windows key and the Start button open AWM's own Start: search, pinned apps, Store
-apps, Steam and Epic games.
+apps, Steam and Epic games. Sleep, restart and shut down below (the last two need a second click);
+Hibernate can be added in Settings.
 
 **EZ Image** — a scissors button on the taskbar.
 - Click it to snip (click a window to take just that window, or drag out an area; Space moves the
@@ -46,8 +49,8 @@ cargo build --release
 ```
 Output: `target\x86_64-pc-windows-gnu\release\awm.exe`
 
-Releases build themselves: push a tag like `v0.2.0` and GitHub Actions builds `awm.exe` and
-publishes it on the Releases page (`.github/workflows/release.yml`).
+Releases build themselves: every push to main builds `awm.exe` on GitHub Actions and publishes it
+as a new release (v<major>.<minor>.<build>, taken from `Cargo.toml`).
 
 ## Config
 

@@ -140,8 +140,12 @@ pub fn set_off(off: bool) {
     if off {
         flick::restore_all_parked();
         crate::progress::stop();
+        unsafe { crate::traysvc::stop() };
     } else if config::load().progress {
         crate::progress::start();
+    }
+    if !off && crate::traysvc::wanted() {
+        unsafe { crate::traysvc::start() };
     }
     taskbar::set_off(off);
     unsafe {
@@ -271,6 +275,19 @@ pub unsafe fn create(inst: HINSTANCE) -> HWND {
     let nid = tray_data(hwnd, icon, &tip_text());
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     hwnd
+}
+
+/// Add the star again (to whoever hosts the tray now: AWM itself on Windows 11).
+pub fn readd() {
+    unsafe {
+        let hwnd = HWND(TRAY.load(Ordering::Relaxed) as *mut c_void);
+        if hwnd.0.is_null() {
+            return;
+        }
+        let icon = HICON(ICON.load(Ordering::Relaxed) as *mut c_void);
+        let nid = tray_data(hwnd, icon, &tip_text());
+        let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+    }
 }
 
 pub unsafe fn destroy(hwnd: HWND) {

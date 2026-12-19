@@ -184,7 +184,7 @@ pub fn close() {
 
 fn size_dip(kind: Kind, n_icons: usize) -> (i32, i32) {
     match kind {
-        Kind::Network => (320, 296),
+        Kind::Network => (320, if crate::sysinfo::vpn_installed() { 296 } else { 110 }),
         Kind::Volume => (300, 104),
         Kind::Panel => (332, 262),
         Kind::Menu => (0, 0),
@@ -531,7 +531,10 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
             let tx = pad + d(48.0);
             text(dc, p.f_med, &title, R { l: tx, t: cy - d(20.0), r: p.w - pad, b: cy }, TEXT, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
             text(dc, p.f_small, &sub, R { l: tx, t: cy, r: p.w - pad, b: cy + d(20.0) }, DIM, DT_LEFT | DT_TOP | DT_SINGLELINE);
-            // the VPN: its own card, so it is clearly about the VPN and not the internet connection
+            // the VPN (Mullvad, when it is installed): its own card, so it is clearly about the VPN
+            // and not the internet connection
+            let vpn = crate::sysinfo::vpn_installed();
+            if vpn {
             let card = R { l: pad, t: d(64.0), r: p.w - pad, b: d(240.0) };
             cv.rrect(card, d(8.0) as f32, CARD, 1.0);
             let v = &net.vpn;
@@ -590,7 +593,9 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
                     text(dc, p.f_small, val, vr, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                 }
             }
-            let btn = R { l: pad, t: d(250.0), r: p.w - pad, b: d(284.0) };
+            }
+            let bt = if vpn { d(250.0) } else { d(64.0) };
+            let btn = R { l: pad, t: bt, r: p.w - pad, b: bt + d(34.0) };
             let idx = p.widgets.len();
             cv.rrect(btn, d(6.0) as f32, if is_hot(idx) { CARD_HOT } else { CARD }, 1.0);
             text(dc, p.f_small, "Network settings", btn, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -620,6 +625,7 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
             let gap = d(8.0);
             let tw = (p.w - pad * 2 - gap * 2) / 3;
             let th = d(76.0);
+            let vpn = crate::sysinfo::vpn_installed();
             let tiles: [(&str, String, bool, Act, u8); 6] = [
                 (
                     if net.wifi_up { "Wi-Fi" } else { "Network" },
@@ -629,13 +635,18 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
                     0,
                 ),
                 ("Microphone", if !audio.has_mic { "None".into() } else if audio.mic_muted { "Muted".into() } else { "On".into() }, audio.has_mic && !audio.mic_muted, Act::Mic, 1),
-                (
-                    "VPN",
-                    if net.vpn_known { if net.vpn_connected { "Connected".into() } else { "Off".into() } } else { "Not found".into() },
-                    net.vpn_connected,
-                    if net.vpn_known { Act::Vpn } else { Act::Uri("ms-settings:network-vpn") },
-                    2,
-                ),
+                if vpn {
+                    (
+                        "VPN",
+                        if net.vpn_known { if net.vpn_connected { "Connected".into() } else { "Off".into() } } else { "Not found".into() },
+                        net.vpn_connected,
+                        if net.vpn_known { Act::Vpn } else { Act::Uri("ms-settings:network-vpn") },
+                        2,
+                    )
+                } else {
+                    // no Mullvad: a shortcut to night light in its place
+                    ("Night light", "Settings".into(), false, Act::Uri("ms-settings:nightlight"), 6)
+                },
                 (
                     "Bluetooth",
                     if !net.bt_present { "None".into() } else if net.bt_connected > 0 { format!("{} connected", net.bt_connected) } else { "On".into() },
@@ -667,6 +678,7 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
                     // green when connected (darker, on the light tile), red when it is off
                     2 => cv.shield(gx, gy, gs, if on { c(46, 140, 80) } else if net.vpn_known { VPN_OFF } else { fg }, on),
                     3 => cv.bluetooth(gx, gy, gs, fg),
+                    6 => cv.moon(gx, gy, gs, fg),
                     4 => cv.speaker(gx, gy, gs, audio.vol, audio.muted, fg),
                     _ => cv.gear(gx, gy, gs, fg, bgc),
                 }
@@ -1241,10 +1253,19 @@ unsafe extern "system" fn sub_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 let i = p.rows.iter().find(|r| r.0.contains(x, y)).map(|r| r.1)?;
                 let it = p.items.get_mut(i)?;
                 it.checked = !it.checked;
-                Some(it.id)
+                Some((it.id, it.checked))
             })
             .flatten();
-            if let Some(id) = id {
+            if let Some((id, checked)) = id {
+                // the parent menu keeps the new tick too: the submenu is built again from it
+                // each time it reopens, and a stale tick there would toggle the wrong way
+                if let Some(parent) = sub_parent() {
+                    with_pop(|p| {
+                        if let Some(row) = p.menu.iter_mut().find(|i| i.id == parent).and_then(|i| i.sub.iter_mut().find(|s| s.id == id)) {
+                            row.checked = checked;
+                        }
+                    });
+                }
                 if let Some(cb) = SUB_CB.with(|c| c.borrow().clone()) {
                     cb(id);
                 }

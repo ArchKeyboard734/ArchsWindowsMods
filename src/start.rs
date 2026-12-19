@@ -605,6 +605,27 @@ static WIN_OTHER: AtomicBool = AtomicBool::new(false);
 pub const MAGIC: usize = 0x4157_4D31; // marks key events we inject ourselves
 /// The Start module: the Windows key and the bar's Start button open AWM's Start (off = Windows' own).
 pub static ENABLED: AtomicBool = AtomicBool::new(true);
+/// The Hibernate button next to Sleep (Settings; off out of the box).
+pub static HIBERNATE: AtomicBool = AtomicBool::new(false);
+
+/// Hibernate is offered: switched on in Settings, and Windows can hibernate (it can be
+/// turned off with powercfg). Asked of Windows at most every few seconds.
+fn hibernate_shown() -> bool {
+    if !HIBERNATE.load(Ordering::Relaxed) {
+        return false;
+    }
+    thread_local! { static OK: std::cell::Cell<(f64, bool)> = const { std::cell::Cell::new((-1e9, false)) }; }
+    let now = now_ms();
+    OK.with(|c| {
+        let (t, ok) = c.get();
+        if now - t < 5000.0 {
+            return ok;
+        }
+        let ok = unsafe { windows::Win32::System::Power::IsPwrHibernateAllowed() } != 0;
+        c.set((now, ok));
+        ok
+    })
+}
 
 /// Open Windows' own Start menu (a Windows-key tap our hook lets through).
 pub fn open_native() {
@@ -855,6 +876,7 @@ unsafe fn paint(p: &mut St, hdc: HDC) {
     text(dc, p.f_user, &initial, R { l: acx as i32 - d(17.0), t: acy as i32 - d(17.0), r: acx as i32 + d(17.0), b: acy as i32 + d(17.0) }, c(10, 10, 10), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     let armed_label = |a: A| match a {
         A::SignOut => Some("Click again to sign out"),
+        A::Hibernate => Some("Click again to hibernate"),
         A::Restart => Some("Click again to restart"),
         A::Shutdown => Some("Click again to shut down"),
         _ => None,
@@ -896,9 +918,9 @@ unsafe fn paint(p: &mut St, hdc: HDC) {
         let grp = R { l: pad, t: top + d(2.0), r: p.w - pad, b: top + d(2.0) + d(40.0) };
         let rad = d(8.0) as f32;
         cv.rrect(grp, rad, CARD, 1.0);
-        let chips = [A::Sleep, A::Hibernate, A::Restart, A::Shutdown];
+        let chips: &[A] = if hibernate_shown() { &[A::Sleep, A::Hibernate, A::Restart, A::Shutdown] } else { &[A::Sleep, A::Restart, A::Shutdown] };
         let n = chips.len() as i32;
-        for (i, a) in chips.into_iter().enumerate() {
+        for (i, &a) in chips.iter().enumerate() {
             let i = i as i32;
             let l = grp.l + grp.w() * i / n;
             let r = R { l, t: grp.t, r: grp.l + grp.w() * (i + 1) / n, b: grp.b };
@@ -1181,8 +1203,8 @@ fn activate(p: &mut St, a: A) -> Option<(A, Option<App>)> {
             None
         }
         A::Search => None,
-        A::SignOut | A::Restart | A::Shutdown => {
-            // these end the session: the first click only arms them
+        A::SignOut | A::Hibernate | A::Restart | A::Shutdown => {
+            // these end the session (or power off): the first click only arms them
             let now = now_ms();
             if matches!(p.armed, Some((x, t)) if x == a && now - t < 3000.0) {
                 Some((a, None))
@@ -1499,7 +1521,7 @@ fn help_text(p: &St, a: A) -> Option<String> {
             A::Lock => "Lock the PC. Your apps stay open",
             A::SignOut => "Sign out of Windows, closing all apps (click twice)",
             A::Sleep => "Sleep: low power, wakes in seconds. Apps stay open",
-            A::Hibernate => "Hibernate: saves everything to disk and powers off. Apps stay open",
+            A::Hibernate => "Hibernate: saves everything to disk and powers off. Apps stay open (click twice)",
             A::Restart => "Restart the PC, closing all apps (click twice)",
             A::Shutdown => "Turn the PC off, closing all apps (click twice)",
             A::View(0) => "Show apps as a list",

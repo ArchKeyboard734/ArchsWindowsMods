@@ -1,10 +1,13 @@
-# Push a tag like v0.2.0 and this builds awm.exe and publishes it as a release.
-#   git tag v0.2.0
-#   git push origin v0.2.0
+# Every push to main builds awm.exe and publishes it as a new release.
+# The version is Cargo.toml's major.minor plus this workflow's run number, e.g. v0.2.14
+# (bump the version in Cargo.toml for a new minor). Pushing a tag like v1.0.0 by hand
+# publishes a release under that name instead.
 name: Release
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
   # also runnable by hand from the Actions tab (builds and keeps the exe as an artifact)
@@ -12,6 +15,11 @@ on:
 
 permissions:
   contents: write
+
+# one release at a time, in push order
+concurrency:
+  group: release
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -44,9 +52,26 @@ jobs:
           name: awm
           path: target/x86_64-pc-windows-gnu/release/awm.exe
 
+      # a push to main: v<major>.<minor>.<run number>; a pushed tag: that tag
+      - name: Pick the version
+        id: ver
+        if: github.event_name == 'push'
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+          } else {
+            $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(\d+)\.(\d+)' | Select-Object -First 1).Matches[0].Groups
+            $tag = "v$($v[1].Value).$($v[2].Value).${{ github.run_number }}"
+          }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
       - name: Publish the release
-        if: github.ref_type == 'tag'
+        if: github.event_name == 'push'
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           files: target/x86_64-pc-windows-gnu/release/awm.exe
           generate_release_notes: true
+          make_latest: true

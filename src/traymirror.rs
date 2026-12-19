@@ -84,7 +84,7 @@ unsafe extern "system" fn child_cb(h: HWND, lp: LPARAM) -> BOOL {
 
 unsafe fn toolbars() -> Vec<Toolbar> {
     let mut out = Vec::new();
-    let tray = FindWindowW(w!("Shell_TrayWnd"), None).unwrap_or_default();
+    let tray = crate::traysvc::explorer_tray().unwrap_or_default();
     if !tray.0.is_null() {
         let mut v: Vec<HWND> = Vec::new();
         let _ = EnumChildWindows(Some(tray), Some(child_cb), LPARAM(&mut v as *mut _ as isize));
@@ -154,8 +154,16 @@ unsafe fn drop_unseen(seen: &[isize]) {
     }
 }
 
+/// Whether Explorer keeps its tray icons in the classic toolbars (Windows 10, early Windows 11).
+pub fn classic_available() -> bool {
+    unsafe { toolbars().iter().any(|t| !t.overflow) }
+}
+
 /// Every tray icon Explorer currently knows (promoted ones, then the hidden/overflow ones).
 pub fn scan() -> Vec<TrayIcon> {
+    if crate::traysvc::active() {
+        return crate::traysvc::scan();
+    }
     let mut icons = Vec::new();
     let mut seen: Vec<isize> = Vec::new();
     unsafe {
@@ -214,6 +222,9 @@ pub fn scan() -> Vec<TrayIcon> {
 
 /// Click an icon like a real user would: post the mouse messages to Explorer's toolbar.
 pub fn click(owner: isize, uid: u32, right: bool) -> bool {
+    if crate::traysvc::active() {
+        return crate::traysvc::click(owner, uid, right);
+    }
     unsafe {
         for tb in toolbars() {
             let Some(rem) = Remote::open(tb.hwnd) else { continue };

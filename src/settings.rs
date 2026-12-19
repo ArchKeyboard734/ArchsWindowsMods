@@ -26,8 +26,9 @@ const RED: Col = c(229, 28, 35);
 
 const W: f64 = 440.0;
 const PAD: f64 = 20.0;
-const ROW_H: f64 = 60.0;
-const ROW_GAP: f64 = 8.0;
+const ROW_H: f64 = 46.0; // rows of a section sit together in one card
+const MASTER_H: f64 = 56.0; // the AWM on/off card above the sections
+const SEC_GAP: f64 = 12.0; // after each section's card
 
 #[derive(Clone, Copy, PartialEq)]
 enum Key {
@@ -41,6 +42,7 @@ enum Key {
     Previews,
     Progress,
     Off,
+    Hibernate,
     Autostart,
     NativeHidden,
 }
@@ -64,18 +66,18 @@ const TASKBAR_OPTS: &[Row] = &[
     Row { key: Key::Progress, title: "Progress bars", desc: "Downloads show their progress on the app's underline", needs_taskbar: true },
     Row { key: Key::NativeHidden, title: "Hide the Windows taskbars", desc: "Keep them out of the way while AWM's are on", needs_taskbar: true },
 ];
+const START_OPTS: &[Row] = &[Row { key: Key::Hibernate, title: "Hibernate button", desc: "Next to Sleep in Start (click twice to hibernate)", needs_taskbar: false }];
 const EZ_OPTS: &[Row] = &[
     Row { key: Key::EzFiles, title: "Keep copied image files", desc: "Copying a .png or .jpg in Explorer adds it too", needs_taskbar: false },
     Row { key: Key::EzExpire, title: "Delete after 60 minutes", desc: "Counted from each image's last edit; pinned ones stay", needs_taskbar: false },
     Row { key: Key::EzPause, title: "Pause", desc: "Don't keep copied images for now", needs_taskbar: false },
 ];
 const GENERAL: &[Row] = &[
-    Row { key: Key::Off, title: "AWM on", desc: "Off puts Windows back to normal; turn it on again from here or the tray icon", needs_taskbar: false },
     Row { key: Key::Autostart, title: "Start with Windows", desc: "Open AWM when you sign in", needs_taskbar: false },
 ];
 
-fn sections() -> [(&'static str, &'static [Row]); 4] {
-    [("MODULES", MODULES), ("TASKBAR", TASKBAR_OPTS), ("EZ IMAGE", EZ_OPTS), ("GENERAL", GENERAL)]
+fn sections() -> [(&'static str, &'static [Row]); 5] {
+    [("MODULES", MODULES), ("TASKBAR", TASKBAR_OPTS), ("START", START_OPTS), ("EZ IMAGE", EZ_OPTS), ("GENERAL", GENERAL)]
 }
 
 fn get(k: Key) -> bool {
@@ -91,6 +93,7 @@ fn get(k: Key) -> bool {
         Key::Progress => crate::progress::running(),
         Key::Autostart => crate::startup::is_enabled(),
         Key::Off => !crate::util::awm_off(),
+        Key::Hibernate => crate::start::HIBERNATE.load(Ordering::Relaxed),
         Key::NativeHidden => crate::taskbar::menu_state().native_hidden,
     }
 }
@@ -141,6 +144,10 @@ fn toggle(k: Key) {
             config::ini_set("autostart", b(on));
         }
         Key::Off => crate::tray::set_off(!on),
+        Key::Hibernate => {
+            crate::start::HIBERNATE.store(on, Ordering::Relaxed);
+            config::ini_set("start_hibernate", b(on));
+        }
     }
 }
 
@@ -194,7 +201,7 @@ pub fn init(inst: HINSTANCE) {
 fn height_dip() -> f64 {
     let rows: usize = sections().iter().map(|s| s.1.len()).sum();
     let secs = sections().len() as f64;
-    76.0 + secs * 30.0 + rows as f64 * (ROW_H + ROW_GAP) + 34.0
+    76.0 + MASTER_H + SEC_GAP + secs * (26.0 + SEC_GAP) + rows as f64 * ROW_H + 30.0
 }
 
 /// Open the settings (or bring them to the front if they are open).
@@ -259,6 +266,32 @@ fn mix(a: Col, b: Col, t: f32) -> Col {
     ch(16) | ch(8) | ch(0)
 }
 
+/// A row's switch at the right of `r`: its knob glides, the track brightens as it turns on.
+/// True while it is still moving.
+fn switch(sw: &mut Vec<(Key, f32)>, cv: &crate::canvas::Canvas, key: Key, on: bool, r: R, sw_w: i32, sh: i32, fade: f32, k: f32, s: f32) -> bool {
+    let target = if on { 1.0 } else { 0.0 };
+    let mut busy = false;
+    let v = match sw.iter_mut().find(|x| x.0 == key) {
+        Some(x) => {
+            x.1 += (target - x.1) * k;
+            if (target - x.1).abs() < 0.01 {
+                x.1 = target;
+            } else {
+                busy = true;
+            }
+            x.1
+        }
+        None => target,
+    };
+    let sl = r.r - (14.0 * s).round() as i32 - sw_w;
+    let scy = (r.t + r.b) / 2;
+    let track = R { l: sl, t: scy - sh / 2, r: sl + sw_w, b: scy + sh / 2 };
+    cv.rrect(track, sh as f32 / 2.0, mix(BG, mix(c(78, 78, 78), ON, v), fade), 1.0);
+    let kx = sl as f32 + sh as f32 / 2.0 + v * (sw_w - sh) as f32;
+    cv.disc(kx, scy as f32, sh as f32 / 2.0 - 3.0 * s, mix(BG, mix(c(196, 196, 196), c(36, 36, 36), v), fade), 1.0);
+    busy
+}
+
 unsafe fn paint(p: &mut Set) {
     let s = p.scale as f32;
     let d = |v: f64| (v * p.scale).round() as i32;
@@ -294,46 +327,46 @@ unsafe fn paint(p: &mut Set) {
     p.hits.push((close, Hot::Close));
 
     let tb_on = get(Key::Taskbar);
+    let awm_on = get(Key::Off);
     let mut y = d(76.0);
+    // AWM as a whole, on its own above everything else
+    {
+        let r = R { l: pad, t: y, r: p.w - pad, b: y + d(MASTER_H) };
+        cv.rrect(r, 10.0 * s, CARD, 1.0);
+        let sw_w = d(42.0);
+        let tr = r.r - d(14.0) - sw_w - d(12.0);
+        text(dc, p.f_med, if awm_on { "AWM is on" } else { "AWM is off" }, R { l: r.l + d(14.0), t: r.t + d(8.0), r: tr, b: r.t + d(29.0) }, TEXT, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+        let desc = if awm_on { "Off puts Windows back to normal; every setting is kept" } else { "Windows is back to normal. Turn on to bring AWM back" };
+        text(dc, p.f_small, desc, R { l: r.l + d(14.0), t: r.t + d(31.0), r: tr, b: r.b - d(6.0) }, DIM, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+        busy |= switch(&mut p.sw, &cv, Key::Off, awm_on, r, sw_w, d(22.0), 1.0, k(55.0), s);
+        p.hits.push((r, Hot::Row(Key::Off)));
+        y = r.b + d(SEC_GAP);
+    }
     for (label, rows) in sections() {
         text(dc, p.f_label, label, R { l: pad + d(4.0), t: y, r: p.w - pad, b: y + d(22.0) }, DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        y += d(30.0);
-        for row in rows {
+        y += d(26.0);
+        let card = R { l: pad, t: y, r: p.w - pad, b: y + d(ROW_H) * rows.len() as i32 };
+        cv.rrect(card, 10.0 * s, CARD, 1.0);
+        for (ri, row) in rows.iter().enumerate() {
             let r = R { l: pad, t: y, r: p.w - pad, b: y + d(ROW_H) };
-            cv.rrect(r, 8.0 * s, CARD, 1.0);
+            if ri > 0 {
+                cv.fill(R { l: r.l + d(14.0), t: r.t, r: r.r - d(14.0), b: r.t + 1 }, c(56, 56, 56));
+            }
             let on = get(row.key);
             // options that only matter with the taskbar on fade back while it is off
-            let fade = if row.needs_taskbar && !tb_on { 0.45 } else { 1.0 };
+            // and everything does while AWM itself is off
+            let fade = if !awm_on || (row.needs_taskbar && !tb_on) { 0.45 } else { 1.0 };
             let tcol = mix(BG, TEXT, fade);
             let dcol = mix(BG, DIM, fade);
-            let sw_w = d(42.0);
+            let sw_w = d(36.0);
             let tr = r.r - d(14.0) - sw_w - d(12.0);
-            text(dc, p.f_med, row.title, R { l: r.l + d(14.0), t: r.t + d(9.0), r: tr, b: r.t + d(30.0) }, tcol, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
-            text(dc, p.f_small, row.desc, R { l: r.l + d(14.0), t: r.t + d(32.0), r: tr, b: r.b - d(8.0) }, dcol, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
-            // the switch: its knob glides, the track brightens as it turns on
-            let target = if on { 1.0 } else { 0.0 };
-            let v = match p.sw.iter_mut().find(|x| x.0 == row.key) {
-                Some(x) => {
-                    x.1 += (target - x.1) * k(55.0);
-                    if (target - x.1).abs() < 0.01 {
-                        x.1 = target;
-                    } else {
-                        busy = true;
-                    }
-                    x.1
-                }
-                None => target,
-            };
-            let sh = d(22.0);
-            let sl = r.r - d(14.0) - sw_w;
-            let scy = (r.t + r.b) / 2;
-            let track = R { l: sl, t: scy - sh / 2, r: sl + sw_w, b: scy + sh / 2 };
-            cv.rrect(track, sh as f32 / 2.0, mix(BG, mix(c(78, 78, 78), ON, v), fade), 1.0);
-            let kx = sl as f32 + sh as f32 / 2.0 + v * (sw_w - sh) as f32;
-            cv.disc(kx, scy as f32, sh as f32 / 2.0 - 3.0 * s, mix(BG, mix(c(196, 196, 196), c(36, 36, 36), v), fade), 1.0);
+            text(dc, p.f_med, row.title, R { l: r.l + d(14.0), t: r.t + d(5.0), r: tr, b: r.t + d(24.0) }, tcol, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+            text(dc, p.f_small, row.desc, R { l: r.l + d(14.0), t: r.t + d(25.0), r: tr, b: r.b - d(4.0) }, dcol, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+            busy |= switch(&mut p.sw, &cv, row.key, on, r, sw_w, d(19.0), fade, k(55.0), s);
             p.hits.push((r, Hot::Row(row.key)));
-            y += d(ROW_H + ROW_GAP);
+            y += d(ROW_H);
         }
+        y += d(SEC_GAP);
     }
     text(dc, p.f_small, "Changes apply straight away and are saved.", R { l: pad, t: y, r: p.w - pad, b: y + d(22.0) }, c(110, 110, 110), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
@@ -407,6 +440,19 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             if wp.0 == 0x1B {
                 crate::popfx::dismiss(hwnd);
             }
+            LRESULT(0)
+        }
+        m if m == WM_APP + 0x78 => {
+            // test: save what the window draws (its own pixels only) as a PNG next to the log
+            SET.with(|s| {
+                if let Some(p) = s.borrow().as_ref() {
+                    let px: Vec<u8> = p.back.px().iter().flat_map(|&c| [(c & 0xFF) as u8, (c >> 8 & 0xFF) as u8, (c >> 16 & 0xFF) as u8, 255]).collect();
+                    let log = crate::util::LOG_PATH.get().cloned().unwrap_or_default();
+                    if let Some(dir) = std::path::Path::new(&log).parent().filter(|_| !log.is_empty()) {
+                        let _ = crate::ezimage::save_png(&dir.join("settings-test.png"), &px, p.w as u32, p.h as u32);
+                    }
+                }
+            });
             LRESULT(0)
         }
         WM_MOUSEMOVE => {

@@ -943,7 +943,7 @@ unsafe extern "system" fn enum_secondary(h: HWND, lp: LPARAM) -> BOOL {
 
 unsafe fn native_windows() -> Vec<HWND> {
     let mut v = Vec::new();
-    if let Ok(h) = FindWindowW(w!("Shell_TrayWnd"), None) {
+    if let Some(h) = crate::traysvc::explorer_tray() {
         v.push(h);
     }
     let _ = EnumWindows(Some(enum_secondary), LPARAM(&mut v as *mut _ as isize));
@@ -3390,6 +3390,14 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             mark_launching("C:\\Windows\\System32\\notepad.exe"); // an unpinned app, not started
         } else if wp.0 == usize::MAX - 6 {
             crate::ezimage::snip();
+        } else if wp.0 == usize::MAX - 7 {
+            crate::traysvc::start(); // test: host the tray as on Windows 11
+        } else if wp.0 == usize::MAX - 8 {
+            crate::traysvc::stop();
+        } else if wp.0 == usize::MAX - 10 {
+            crate::traysvc::DEBUG.with(|d| d.set(!d.get()));
+        } else if wp.0 == usize::MAX - 9 {
+            log(&format!("traysvc: {}", crate::traysvc::describe()));
         } else if wp.0 == usize::MAX - 5 {
             crate::ezedit::open_test();
         } else if wp.0 == usize::MAX - 4 {

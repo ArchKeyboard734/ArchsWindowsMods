@@ -133,13 +133,28 @@ pub fn toggle_mic() {
 //  Network / Bluetooth / VPN worker
 // ============================================================================
 fn mullvad_cli() -> Option<PathBuf> {
-    for base in ["C:\\Program Files\\Mullvad VPN\\resources\\mullvad.exe", "C:\\Program Files\\Mullvad VPN\\mullvad.exe"] {
-        let p = PathBuf::from(base);
+    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
+    for sub in ["Mullvad VPN\\resources\\mullvad.exe", "Mullvad VPN\\mullvad.exe"] {
+        let p = PathBuf::from(&pf).join(sub);
         if p.exists() {
             return Some(p);
         }
     }
     None
+}
+
+/// Mullvad VPN is installed (its controls only show then). Looked up at most every few seconds.
+pub fn vpn_installed() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static AT: AtomicU64 = AtomicU64::new(0); // (seconds since start << 1) | installed
+    let now = (crate::util::now_ms() / 1000.0) as u64 + 1;
+    let v = AT.load(Ordering::Relaxed);
+    if v != 0 && now - (v >> 1) < 10 {
+        return v & 1 == 1;
+    }
+    let ok = mullvad_cli().is_some();
+    AT.store((now << 1) | ok as u64, Ordering::Relaxed);
+    ok
 }
 
 fn run_cli(args: &[&str]) -> Option<String> {

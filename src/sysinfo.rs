@@ -100,6 +100,95 @@ pub fn audio() -> Audio {
     }
 }
 
+/// A sound output (speakers, headphones, a monitor's speakers, ...).
+#[derive(Clone, PartialEq)]
+pub struct Output {
+    pub id: String,
+    pub name: String,
+    pub default: bool,
+}
+
+thread_local! {
+    static OUTPUTS: std::cell::RefCell<Vec<Output>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// The sound outputs as last read (see `read_outputs`).
+pub fn outputs() -> Vec<Output> {
+    OUTPUTS.with(|o| o.borrow().clone())
+}
+
+/// Read the connected sound outputs again (when the volume menu opens, and after a switch).
+pub fn read_outputs() {
+    let list = unsafe { list_outputs() }.unwrap_or_default();
+    OUTPUTS.with(|o| *o.borrow_mut() = list);
+}
+
+unsafe fn list_outputs() -> Option<Vec<Output>> {
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
+    let def = en.GetDefaultAudioEndpoint(eRender, eConsole).ok().and_then(|d| d.GetId().ok()).map(|p| {
+        let s = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        s
+    });
+    let all = en.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE).ok()?;
+    let name_key = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+    let mut out = Vec::new();
+    for i in 0..all.GetCount().unwrap_or(0) {
+        let Ok(dev) = all.Item(i) else { continue };
+        let Ok(p) = dev.GetId() else { continue };
+        let id = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as *const c_void));
+        let name = dev
+            .OpenPropertyStore(STGM_READ)
+            .ok()
+            .and_then(|st| st.GetValue(&name_key).ok())
+            .and_then(|v| PropVariantToStringAlloc(&v).ok())
+            .map(|p| {
+                let s = p.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(p.0 as *const c_void));
+                s
+            })
+            .unwrap_or_else(|| "Sound output".to_string());
+        out.push(Output { default: def.as_deref() == Some(id.as_str()), id, name });
+    }
+    Some(out)
+}
+
+/// Make `id` the default sound output, for every kind of sound (like picking it in the Windows
+/// sound flyout). Windows has no public call for this; this is the interface its own sound
+/// settings use (IPolicyConfig), as tools like EarTrumpet do.
+pub fn set_default_output(id: &str) {
+    use windows::core::Interface;
+    unsafe {
+        const CLSID_POLICY_CONFIG: windows::core::GUID = windows::core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
+        const IID_POLICY_CONFIG: windows::core::GUID = windows::core::GUID::from_u128(0xf8679f50_850a_41cf_9c72_430f290290c8);
+        let Ok(unk) = CoCreateInstance::<_, windows::core::IUnknown>(&CLSID_POLICY_CONFIG, None, CLSCTX_ALL) else {
+            crate::util::log("audio: the policy config interface is not available");
+            return;
+        };
+        let mut pc: *mut c_void = std::ptr::null_mut();
+        if unk.query(&IID_POLICY_CONFIG, &mut pc).is_err() || pc.is_null() {
+            crate::util::log("audio: IPolicyConfig is not available");
+            return;
+        }
+        // vtable: IUnknown (3), then 10 methods before SetDefaultEndpoint(id, role)
+        let vt = *(pc as *const *const usize);
+        let set: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> windows::core::HRESULT = std::mem::transmute(*vt.add(13));
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*vt.add(2));
+        let w = wide(id);
+        for role in [eConsole, eMultimedia, eCommunications] {
+            let hr = set(pc, PCWSTR(w.as_ptr()), role.0);
+            if hr.is_err() {
+                crate::util::log(&format!("audio: switching output failed ({hr:?})"));
+            }
+        }
+        release(pc);
+    }
+    read_outputs();
+}
+
 pub fn set_volume(v: f32) {
     unsafe {
         if let Some(e) = endpoint(eRender) {

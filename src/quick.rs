@@ -75,6 +75,8 @@ enum Act {
     MediaNext,
     Seek,
     Tray(isize, u32),
+    /// switch to the sound output at this place in the list
+    Output(usize),
 }
 
 struct Widget {
@@ -182,10 +184,22 @@ pub fn close() {
     }
 }
 
+/// The volume menu, in dip: (outputs list top, row height, settings link top, height).
+fn volume_layout() -> (i32, i32, i32, i32) {
+    let n = crate::sysinfo::outputs().len() as i32;
+    let row = 34;
+    if n == 0 {
+        return (0, row, 62, 104);
+    }
+    let list = 82;
+    let link = list + n * row + 8;
+    (list, row, link, link + 28 + 14)
+}
+
 fn size_dip(kind: Kind, n_icons: usize) -> (i32, i32) {
     match kind {
         Kind::Network => (320, if crate::sysinfo::vpn_installed() { 296 } else { 110 }),
-        Kind::Volume => (300, 104),
+        Kind::Volume => (300, volume_layout().3),
         Kind::Panel => (332, 262),
         Kind::Menu => (0, 0),
         Kind::Media => (320, 200),
@@ -200,6 +214,9 @@ fn size_dip(kind: Kind, n_icons: usize) -> (i32, i32) {
 /// Open a popup next to `anchor` (screen coordinates) of a bar docked at `edge`.
 pub unsafe fn open(kind: Kind, anchor: R, edge: Edge, scale: f64, icons: Vec<TrayIcon>) {
     close();
+    if kind == Kind::Volume {
+        crate::sysinfo::read_outputs();
+    }
     let inst = HINSTANCE(INST.with(|i| i.get()) as *mut c_void);
     let (wd, hd) = size_dip(kind, icons.len());
     let (w, h) = ((wd as f64 * scale) as i32, (hd as f64 * scale) as i32);
@@ -615,7 +632,26 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
             p.slider = Some(track);
             p.widgets.push(Widget { r: track, act: Act::Slider });
             text(dc, p.f_med, &format!("{shown_pct}"), R { l: row.r - d(40.0), t: row.t, r: row.r, b: row.b }, TEXT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            let link = R { l: pad, t: d(62.0), r: p.w - pad, b: d(90.0) };
+            // where the sound goes: pick another output to switch to it
+            let (list_t, row_h, link_t, _) = volume_layout();
+            let outs = crate::sysinfo::outputs();
+            if !outs.is_empty() {
+                text(dc, p.f_small, "Output", R { l: pad + d(4.0), t: d(list_t as f32 - 24.0), r: p.w - pad, b: d(list_t as f32 - 4.0) }, DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            }
+            for (i, o) in outs.iter().enumerate() {
+                let t = d((list_t + i as i32 * row_h) as f32);
+                let r = R { l: pad, t, r: p.w - pad, b: t + d(row_h as f32 - 2.0) };
+                let idx = p.widgets.len();
+                if o.default {
+                    cv.rrect(r, d(6.0) as f32, CARD, 1.0);
+                    cv.check((r.l + d(14.0)) as f32, ((r.t + r.b) / 2) as f32, d(14.0) as f32, TEXT);
+                } else if is_hot(idx) {
+                    cv.rrect(r, d(6.0) as f32, CARD_HOT, 1.0);
+                }
+                text(dc, p.f_small, &o.name, R { l: r.l + d(30.0), t: r.t, r: r.r - d(8.0), b: r.b }, if o.default { TEXT } else { DIM }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                p.widgets.push(Widget { r, act: Act::Output(i) });
+            }
+            let link = R { l: pad, t: d(link_t as f32), r: p.w - pad, b: d(link_t as f32 + 28.0) };
             let idx = p.widgets.len();
             cv.rrect(link, d(6.0) as f32, if is_hot(idx) { CARD_HOT } else { CARD }, 1.0);
             text(dc, p.f_small, "Sound settings", link, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -980,6 +1016,11 @@ unsafe extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         return LRESULT(0);
                     }
                     Act::Mute => sysinfo::toggle_mute(),
+                    Act::Output(i) => {
+                        if let Some(o) = sysinfo::outputs().get(i).filter(|o| !o.default) {
+                            sysinfo::set_default_output(&o.id);
+                        }
+                    }
                     Act::Mic => sysinfo::toggle_mic(),
                     Act::Vpn => sysinfo::vpn_toggle(),
                     Act::Uri(u) => {

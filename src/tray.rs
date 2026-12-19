@@ -10,7 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config;
 use crate::flick;
-use crate::taskbar::{self, Edge};
+use crate::taskbar;
 
 pub static QUIT: AtomicBool = AtomicBool::new(false);
 static ICON: AtomicIsize = AtomicIsize::new(0);
@@ -25,9 +25,6 @@ static TRAY: AtomicIsize = AtomicIsize::new(0);
 /// posted by a second launch of awm.exe: show the settings
 pub const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 /// AWM's logo (res/awm.svg, compiled into the exe as icon 1; the grey "AWM is off" copy is
 /// icon 2) at `size` px, picked by Windows from the sizes the icon file holds.
@@ -104,54 +101,53 @@ unsafe fn refresh_tray(hwnd: HWND) {
     let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-fn toggle_flick(hwnd: HWND) {
-    let on = !flick::ENABLED.fetch_xor(true, Ordering::Relaxed);
-    config::ini_set("flick", if on { "true" } else { "false" });
-    unsafe { refresh_tray(hwnd) };
-}
-
-unsafe fn check(on: bool) -> MENU_ITEM_FLAGS {
-    if on {
-        MF_STRING | MF_CHECKED
-    } else {
-        MF_STRING
-    }
-}
-
-unsafe fn show_menu(hwnd: HWND) {
+/// The tray icon's menu: AWM's own (like the taskbar's menus), with the same switches as the
+/// Settings window, which it changes the same way (so both always agree).
+unsafe fn show_menu(_hwnd: HWND) {
+    use crate::quick::MenuItem;
     let st = taskbar::menu_state();
-    let menu = CreatePopupMenu().unwrap();
     let off = crate::util::awm_off();
-    let _ = AppendMenuW(menu, MF_STRING, ID_OFF, if off { w!("Turn AWM on") } else { w!("Turn AWM off") });
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    let mut items = vec![
+        MenuItem::new(ID_OFF, if off { "Turn AWM on" } else { "Turn AWM off" }),
+        MenuItem::sep(),
+        MenuItem::new(ID_SETTINGS, "Settings"),
+    ];
     // while AWM is off its modules can't be used (their settings are kept)
-    let dim = if off { MF_GRAYED } else { MENU_ITEM_FLAGS(0) };
-    let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings"));
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, check(flick::ENABLED.load(Ordering::Relaxed)) | dim, ID_FLICK, w!("Flick windows"));
-    let _ = AppendMenuW(menu, check(st.enabled) | dim, taskbar::ID_TOGGLE, w!("Custom taskbars"));
-    for (mi, cur) in st.bars.iter().enumerate() {
-        let sub = CreatePopupMenu().unwrap();
-        let off = wide("Off");
-        let _ = AppendMenuW(sub, check(cur.is_none()), taskbar::ID_BAR_BASE + mi * 8, PCWSTR(off.as_ptr()));
-        for (k, e) in [Edge::Left, Edge::Top, Edge::Right, Edge::Bottom].into_iter().enumerate() {
-            let name = wide(e.label());
-            let _ = AppendMenuW(sub, check(*cur == Some(e)), taskbar::ID_BAR_BASE + mi * 8 + k + 1, PCWSTR(name.as_ptr()));
-        }
-        let title = wide(&format!("Taskbar on monitor {}", mi + 1));
-        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING | dim, sub.0 as usize, PCWSTR(title.as_ptr()));
+    if !off {
+        items.push(MenuItem::sep());
+        items.push(MenuItem::new(ID_FLICK, "Flick windows").checked(flick::ENABLED.load(Ordering::Relaxed)));
+        items.push(MenuItem::new(taskbar::ID_TOGGLE, "Taskbar").checked(st.enabled));
+        items.push(MenuItem::new(taskbar::ID_NATIVE, "Hide the Windows taskbars").checked(st.native_hidden));
     }
-    let _ = AppendMenuW(menu, check(st.native_hidden) | dim, taskbar::ID_NATIVE, w!("Hide the Windows taskbars"));
-    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, check(crate::startup::is_enabled()), ID_STARTUP, w!("Start with Windows"));
-    let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Exit"));
-
+    items.push(MenuItem::sep());
+    items.push(MenuItem::new(ID_STARTUP, "Start with Windows").checked(crate::startup::wanted()));
+    items.push(MenuItem::new(ID_EXIT, "Exit AWM").danger());
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
-    let _ = SetForegroundWindow(hwnd);
-    let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_BOTTOMALIGN, pt.x, pt.y, Some(0), hwnd, None);
-    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-    let _ = DestroyMenu(menu);
+    let mons = crate::util::monitors();
+    let mi = crate::util::best_monitor(&mons, crate::util::R { l: pt.x, t: pt.y, r: pt.x + 1, b: pt.y + 1 });
+    let scale = mons.get(mi).map(|m| m.dpi.max(96) as f64 / 96.0).unwrap_or(1.0);
+    crate::quick::open_menu(items, (pt.x, pt.y), scale, Box::new(|id| command(id)));
+}
+
+/// A tray menu choice.
+fn command(id: usize) {
+    match id {
+        ID_FLICK => {
+            let on = !flick::ENABLED.fetch_xor(true, Ordering::Relaxed);
+            config::ini_set("flick", if on { "true" } else { "false" });
+        }
+        ID_SETTINGS => crate::settings::open(),
+        ID_EXIT => QUIT.store(true, Ordering::Relaxed),
+        ID_OFF => set_off(!crate::util::awm_off()),
+        ID_STARTUP => {
+            let on = !crate::startup::wanted();
+            crate::startup::set_wanted(on);
+            config::ini_set("autostart", if on { "true" } else { "false" });
+        }
+        _ => taskbar::command(id),
+    }
+    crate::settings::refresh();
 }
 
 unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -169,15 +165,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             LRESULT(0)
         }
         WM_COMMAND => {
-            let id = wp.0 & 0xFFFF;
-            match id {
-                ID_FLICK => toggle_flick(hwnd),
-                ID_SETTINGS => crate::settings::open(),
-                ID_EXIT => QUIT.store(true, Ordering::Relaxed),
-                ID_OFF => set_off(!crate::util::awm_off()),
-                ID_STARTUP => crate::startup::set(!crate::startup::is_enabled()),
-                _ => taskbar::command(id),
-            }
+            command(wp.0 & 0xFFFF);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

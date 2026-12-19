@@ -541,6 +541,11 @@ fn redraw() {
     with_set(|p| unsafe { paint(p) });
 }
 
+/// Something was changed from elsewhere (the tray menu): show it, if the window is open.
+pub fn refresh() {
+    redraw();
+}
+
 fn xy(lp: LPARAM) -> (i32, i32) {
     ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32)
 }

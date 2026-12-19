@@ -1,0 +1,4 @@
+# GitHub's language bar counts only AWM itself (Rust): the old AutoHotkey version and the
+# icon-building helper are kept, but left out of it
+legacy/** linguist-vendored
+res/** linguist-vendored

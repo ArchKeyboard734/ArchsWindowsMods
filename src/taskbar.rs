@@ -444,6 +444,7 @@ thread_local! {
     static PEEK_THUMB: Cell<isize> = const { Cell::new(0) };
     static TIMER: Cell<usize> = const { Cell::new(0) };
     static TIMER2: Cell<usize> = const { Cell::new(0) };
+    static SHOW_HOOK: Cell<isize> = const { Cell::new(0) };
     static TB_CREATED_MSG: Cell<u32> = const { Cell::new(0) };
     // windows asking for attention (FlashWindow): when it started, and when it was answered
     static ATTN: RefCell<HashMap<isize, (f64, Option<f64>)>> = RefCell::new(HashMap::new());
@@ -560,6 +561,10 @@ pub fn init(inst: HINSTANCE, cfg: &Cfg) {
         TIMER.with(|t| t.set(id));
         let id2 = SetTimer(None, 0, 30, Some(fg_cb));
         TIMER2.with(|t| t.set(id2));
+        // other processes only (AWM's own hosted tray window shares the class name)
+        use windows::Win32::UI::Accessibility::SetWinEventHook;
+        let hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(native_shown), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        SHOW_HOOK.with(|h| h.set(hook.0 as isize));
         // apps asking for attention (FlashWindowEx) are announced to shell hook windows
         let cls = WNDCLASSW { lpfnWndProc: Some(hook_proc), hInstance: inst, lpszClassName: w!("AWMShellHook"), ..zeroed() };
         RegisterClassW(&cls);
@@ -579,6 +584,10 @@ pub fn shutdown() {
         let t2 = TIMER2.with(|t| t.replace(0));
         if t2 != 0 {
             let _ = KillTimer(None, t2);
+        }
+        let hook = SHOW_HOOK.with(|h| h.replace(0));
+        if hook != 0 {
+            let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(windows::Win32::UI::Accessibility::HWINEVENTHOOK(hook as *mut c_void));
         }
         quick::close();
         destroy_all();
@@ -992,6 +1001,19 @@ unsafe fn set_native_hidden(hide: bool) {
         for h in native_windows() {
             let _ = ShowWindow(h, SW_SHOWNA);
         }
+    }
+}
+
+/// Explorer shows its taskbars again now and then (a tray icon is clicked, the work area changes
+/// while a bar is resized): hide them the moment it does, not at the next scan, so they never
+/// flash into view.
+unsafe extern "system" fn native_shown(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
+    // 0 = the window itself; NATIVE_ORIG is set only while AWM keeps them hidden
+    if id_object != 0 || hwnd.0.is_null() || NATIVE_ORIG.load(Ordering::Relaxed) < 0 {
+        return;
+    }
+    if matches!(class_name(hwnd).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+        let _ = ShowWindow(hwnd, SW_HIDE);
     }
 }
 

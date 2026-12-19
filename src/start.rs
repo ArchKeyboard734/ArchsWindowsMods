@@ -423,15 +423,113 @@ unsafe fn shell_icon(path: &str) -> Option<HICON> {
     il.GetIcon(sfi.iIcon, ILD_TRANSPARENT.0 as u32).ok()
 }
 
+/// A Store app's own logo file, for `shell:AppsFolder\<Family>!<App>`. The shell's image of a
+/// Store app is its logo on an opaque square plate (grey or white corners round a rounded logo),
+/// so like the Windows taskbar this takes the logo from the package itself: the transparent
+/// ("unplated") version, in the size nearest above ISRC.
+fn package_logo(target: &str) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Registry::*;
+    const REPO: &str = "Software\\Classes\\Local Settings\\Software\\Microsoft\\Windows\\CurrentVersion\\AppModel\\Repository";
+    let (family, app) = target.split_once('\\')?.1.split_once('!')?;
+    let mut names = Vec::new();
+    unsafe {
+        let fw = wide(&format!("{REPO}\\Families\\{family}"));
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(fw.as_ptr()), Some(0), KEY_READ, &mut key) != ERROR_SUCCESS {
+            return None;
+        }
+        for i in 0..64u32 {
+            let mut name = [0u16; 256];
+            let mut nl = name.len() as u32;
+            if RegEnumKeyExW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut nl, None, None, None, None) != ERROR_SUCCESS {
+                break;
+            }
+            names.push(String::from_utf16_lossy(&name[..nl as usize]));
+        }
+        let _ = RegCloseKey(key);
+        // newest version first; a resource-only package has no such app and is passed over
+        for full in names.iter().rev() {
+            let pw = wide(&format!("{REPO}\\Packages\\{full}"));
+            let mut buf = [0u16; 520];
+            let mut len = (buf.len() * 2) as u32;
+            if RegGetValueW(HKEY_CURRENT_USER, PCWSTR(pw.as_ptr()), w!("PackageRootFolder"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut len)) != ERROR_SUCCESS {
+                continue;
+            }
+            let root = String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1).min(buf.len())]);
+            if let Some(p) = manifest_logo(Path::new(&root), app) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// The best Square44x44Logo file of app `app` in the package at `root` (see package_logo).
+fn manifest_logo(root: &Path, app: &str) -> Option<String> {
+    let xml = std::fs::read(root.join("AppxManifest.xml")).ok()?;
+    let xml = String::from_utf8_lossy(&xml);
+    let id = format!("Id=\"{app}\"");
+    let mut sect = None;
+    for (i, _) in xml.match_indices("<Application ") {
+        let rest = &xml[i..];
+        if rest[..rest.find('>')?].contains(&id) {
+            let end = rest[1..].find("<Application ").map(|e| e + 1).unwrap_or(rest.len());
+            sect = Some(&rest[..end]);
+            break;
+        }
+    }
+    let s = sect?;
+    let k = s.find("Square44x44Logo=\"")? + "Square44x44Logo=\"".len();
+    let rel = &s[k..k + s[k..].find('"')?];
+    let file = root.join(rel.replace('/', "\\"));
+    let dir = file.parent()?;
+    let stem = format!("{}.", file.file_stem()?.to_str()?.to_lowercase());
+    let ext = format!(".{}", file.extension().and_then(|e| e.to_str()).unwrap_or("png").to_lowercase());
+    // (kind, size distance): unplated target sizes first, then plated ones (transparent around
+    // the logo too), then scaled ones, then the bare file; the smallest size at or above ISRC
+    let mut best: Option<((u8, i32), std::path::PathBuf)> = None;
+    for e in std::fs::read_dir(dir).ok()?.flatten() {
+        let name = e.file_name().to_string_lossy().to_lowercase();
+        let Some(rest) = name.strip_prefix(&stem) else { continue };
+        let q = if rest == &ext[1..] { "" } else if let Some(q) = rest.strip_suffix(&ext) { q } else { continue };
+        if q.contains("contrast") || q.contains("lightunplated") || q.contains("theme-light") {
+            continue;
+        }
+        let num = |pre: &str| q.split('_').find_map(|p| p.strip_prefix(pre)).and_then(|n| n.parse::<i32>().ok());
+        let (kind, size) = if let Some(n) = num("targetsize-") {
+            (if q.contains("altform-unplated") { 0 } else { 1 }, n)
+        } else if let Some(n) = num("scale-") {
+            (2, 44 * n / 100)
+        } else if q.is_empty() {
+            (3, 44)
+        } else {
+            continue;
+        };
+        let dist = if size >= ISRC { size - ISRC } else { 1000 + ISRC - size };
+        if best.as_ref().map(|b| (kind, dist) < b.0).unwrap_or(true) {
+            best = Some(((kind, dist), e.path()));
+        }
+    }
+    best.map(|b| b.1.to_string_lossy().into_owned())
+}
+
+unsafe fn decode_file(f: &IWICImagingFactory, p: &str) -> Option<IWICBitmapSource> {
+    let wp = wide(p);
+    let dec = f.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+    dec.GetFrame(0).ok()?.cast().ok()
+}
+
 unsafe fn load_icon(ico: &Ico) -> Option<Vec<u32>> {
     let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
     let src: IWICBitmapSource = match ico {
-        Ico::Jpg(p) => {
-            let wp = wide(p);
-            let dec = f.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
-            dec.GetFrame(0).ok()?.cast().ok()?
-        }
+        Ico::Jpg(p) => decode_file(&f, p)?,
         Ico::Shell(p) => {
+            if p.to_lowercase().starts_with("shell:appsfolder") {
+                if let Some(px) = package_logo(p).and_then(|l| decode_file(&f, &l)).and_then(|s| to_pixels(&f, &s)) {
+                    return Some(px);
+                }
+            }
             // Store apps (Settings, Calculator, ...) have no classic icon, or only a blank
             // placeholder, so for them the shell item's own image comes first
             let classic = || {
@@ -1952,13 +2050,16 @@ unsafe fn launch_icon(app: &App) -> isize {
     h
 }
 
-/// ISRC x ISRC premultiplied BGRA pixels -> a 32-bit HICON (icons want straight alpha).
+/// ISRC x ISRC premultiplied BGRA pixels -> a 32-bit HICON the size of a normal app icon (the
+/// taskbar draws icons at their own size, so a 48px one would stand out while the app loads).
 unsafe fn pixels_icon(px: &[u32]) -> isize {
+    let t = GetSystemMetrics(SM_CXICON).clamp(16, ISRC);
+    let px = resample(px, t);
     let bi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: ISRC,
-            biHeight: -ISRC,
+            biWidth: t,
+            biHeight: -t,
             biPlanes: 1,
             biBitCount: 32,
             biCompression: BI_RGB.0,
@@ -1968,17 +2069,9 @@ unsafe fn pixels_icon(px: &[u32]) -> isize {
     };
     let mut bits: *mut c_void = std::ptr::null_mut();
     let Ok(col) = CreateDIBSection(None, &bi, DIB_RGB_COLORS, &mut bits, None, 0) else { return 0 };
-    let out = std::slice::from_raw_parts_mut(bits as *mut u32, (ISRC * ISRC) as usize);
-    for (o, &p) in out.iter_mut().zip(px) {
-        let a = p >> 24;
-        *o = if a == 0 {
-            0
-        } else {
-            let un = |v: u32| ((v * 255 + a / 2) / a).min(255);
-            (a << 24) | (un((p >> 16) & 255) << 16) | (un((p >> 8) & 255) << 8) | un(p & 255)
-        };
-    }
-    let mask = CreateBitmap(ISRC, ISRC, 1, 1, None);
+    // resample gives straight alpha already
+    std::slice::from_raw_parts_mut(bits as *mut u32, (t * t) as usize).copy_from_slice(&px);
+    let mask = CreateBitmap(t, t, 1, 1, None);
     let ii = ICONINFO { fIcon: true.into(), xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: col };
     let h = CreateIconIndirect(&ii).map(|h| h.0 as isize).unwrap_or(0);
     let _ = DeleteObject(col.into());

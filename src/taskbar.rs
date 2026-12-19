@@ -36,6 +36,9 @@ pub const ID_TOGGLE: usize = 3;
 pub const ID_NATIVE: usize = 4;
 pub const ID_BAR_BASE: usize = 100; // + monitor*8 + k   (k: 0 = off, 1..=4 = left/top/right/bottom)
 
+/// A closed window's button waits this long before it leaves, in case its app opens another
+/// window right away (installers do, page after page): that window then takes the button over.
+const GONE_GRACE_MS: f64 = 500.0;
 const WM_APPBAR: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_TIP: usize = 2;
@@ -44,7 +47,6 @@ const TIMER_ANIM: usize = 3;
 const BG: Col = c(27, 27, 27);
 const LINE: Col = c(58, 58, 58);
 const HOT: Col = c(46, 46, 46);
-const ACTIVE: Col = c(62, 62, 62);
 const TEXT: Col = c(240, 240, 240);
 const DIM: Col = c(170, 170, 170);
 
@@ -324,6 +326,9 @@ struct Entry {
     path: String, // full exe path of the window's process
     src: isize,   // the window's own icon handle our copy was made from
     own: bool,    // `icon` is a copy we must destroy (not a shared exe icon)
+    /// its window went away at this time: the button stays a moment, in case the app puts up
+    /// another window right away (an installer going to its next page)
+    gone: Option<f64>,
 }
 
 struct Info {
@@ -346,6 +351,8 @@ enum Item {
 #[derive(Default)]
 struct Shared {
     order: Vec<Item>,
+    /// buttons handed from a closed window to its app's new one: (old, new), for the bars
+    handovers: Vec<(isize, isize)>,
     pins: Vec<String>,
     pin_icons: Vec<isize>,
     dead_icons: Vec<(isize, f64)>,
@@ -1938,7 +1945,6 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, sizes: &mut HashMap<i
         );
     }
     for (r, hit) in &lay.items {
-        let hot = bar.hover == Some(*hit);
         let slot = slot_key(*hit).and_then(|k| bar.anim.get(&k));
         // where the cell is drawn right now (it glides and slides, the layout rect is the target)
         let dr = match slot {
@@ -2454,6 +2460,24 @@ unsafe fn refresh() {
             .unwrap_or(false),
         Err(_) => false,
     });
+    // buttons handed from a closed window to its successor keep their place and animation
+    let handovers = SH.with(|s| s.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(|sh| std::mem::take(&mut sh.handovers)))).unwrap_or_default();
+    if !handovers.is_empty() {
+        BARS.with(|b| {
+            if let Ok(mut b) = b.try_borrow_mut() {
+                for bar in b.iter_mut() {
+                    for &(old, new) in &handovers {
+                        if let Some(sl) = bar.anim.remove(&old) {
+                            bar.anim.insert(new, sl);
+                        }
+                        if bar.sel.owner == old {
+                            bar.sel.owner = new;
+                        }
+                    }
+                }
+            }
+        });
+    }
     if changed {
         BARS.with(|b| {
             if let Ok(b) = b.try_borrow() {
@@ -2494,8 +2518,14 @@ impl Shared {
         }
         let old = std::mem::take(&mut self.entries);
         let mut entries: Vec<Entry> = Vec::new();
-        for e in old {
+        let now = now_ms();
+        for mut e in old {
             if infos.iter().any(|x| x.hwnd == e.hwnd) {
+                e.gone = None;
+                entries.push(e);
+            } else if e.gone.map(|g| now - g < GONE_GRACE_MS).unwrap_or(true) {
+                // just closed: kept for a moment (see `gone`)
+                e.gone.get_or_insert(now);
                 entries.push(e);
             } else {
                 if e.own && e.icon != 0 {
@@ -2506,6 +2536,24 @@ impl Shared {
         }
         for inf in &infos {
             if !entries.iter().any(|e| e.hwnd == inf.hwnd) {
+                // the same program's window that just closed: this one takes over its button
+                let heir = entries.iter_mut().find(|e| e.gone.is_some() && !e.path.is_empty() && e.path.eq_ignore_ascii_case(&inf.path));
+                if let Some(e) = heir {
+                    let old = e.hwnd;
+                    e.hwnd = inf.hwnd;
+                    e.gone = None;
+                    for it in self.order.iter_mut() {
+                        if *it == Item::W(old) {
+                            *it = Item::W(inf.hwnd);
+                        }
+                    }
+                    if self.active == old {
+                        self.active = inf.hwnd;
+                    }
+                    self.handovers.push((old, inf.hwnd));
+                    changed = true;
+                    continue;
+                }
                 entries.push(Entry {
                     hwnd: inf.hwnd,
                     title: inf.title.clone(),
@@ -2515,12 +2563,13 @@ impl Shared {
                     path: String::new(),
                     src: 0,
                     own: false,
+                    gone: None,
                 });
                 changed = true;
             }
         }
         for e in entries.iter_mut() {
-            let inf = infos.iter().find(|x| x.hwnd == e.hwnd).unwrap();
+            let Some(inf) = infos.iter().find(|x| x.hwnd == e.hwnd) else { continue }; // lingering
             if inf.new_copy != 0 {
                 if e.own && e.icon != 0 {
                     self.retire_icon(e.icon);
@@ -2626,7 +2675,6 @@ enum Act {
     None,
     Start(R, Edge, f64),
     Activate(isize),
-    Close(isize),
     WinMenu(isize, Option<usize>, String), // window, its pin index, its exe path
     PinMenu(usize),
     Launch(String),
@@ -2719,9 +2767,6 @@ unsafe fn perform(act: Act, hwnd: HWND) {
             } else {
                 let _ = SetForegroundWindow(w);
             }
-        }
-        Act::Close(h) => {
-            let _ = PostMessageW(Some(HWND(h as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
         }
         Act::TrayClick(o, u, right) => {
             traymirror::click(o, u, right);
@@ -3275,25 +3320,6 @@ unsafe fn hide_tip() {
 /// A tooltip or window preview is on screen (the next one then shows without the delay).
 unsafe fn tip_visible() -> bool {
     crate::hovercard::visible()
-}
-
-unsafe fn hide_peek() {
-    crate::hovercard::hide();
-}
-
-/// Places a w x h popup next to `anchor` on the inner side of the bar, kept on the monitor.
-fn beside(anchor: R, edge: Edge, w: i32, h: i32, gap: i32) -> (i32, i32) {
-    let (x, y) = match edge {
-        Edge::Left => (anchor.r + gap, (anchor.t + anchor.b) / 2 - h / 2),
-        Edge::Right => (anchor.l - gap - w, (anchor.t + anchor.b) / 2 - h / 2),
-        Edge::Top => ((anchor.l + anchor.r) / 2 - w / 2, anchor.b + gap),
-        Edge::Bottom => ((anchor.l + anchor.r) / 2 - w / 2, anchor.t - gap - h),
-    };
-    let mons = monitors();
-    match mons.get(best_monitor(&mons, anchor)) {
-        Some(m) => (x.clamp(m.full.l, (m.full.r - w).max(m.full.l)), y.clamp(m.full.t, (m.full.b - h).max(m.full.t))),
-        None => (x, y),
-    }
 }
 
 /// A live preview of a window next to its taskbar button, like the Windows taskbar's thumbnails.
@@ -4021,7 +4047,7 @@ fn launch_icon(id: usize) -> isize {
 /// A window's progress where its underline is: the underline widens (by `pp`, 0..1) into a
 /// grey full-width track with a white bar from the left, and a pulse running towards its end.
 #[allow(clippy::too_many_arguments)]
-fn draw_progress(cv: &Canvas, bar: &Bar, dr: &R, cx: i32, by: i32, line_h: i32, th: f32, s: f32, sl: &Slot, pp: f32, val: f32, state: u32, now: f64) {
+fn draw_progress(cv: &Canvas, _bar: &Bar, dr: &R, cx: i32, by: i32, line_h: i32, th: f32, s: f32, sl: &Slot, pp: f32, val: f32, state: u32, now: f64) {
     use crate::progress::{TBPF_ERROR, TBPF_INDETERMINATE, TBPF_NORMAL, TBPF_PAUSED};
     let e = pp * pp * (3.0 - 2.0 * pp);
     let norm = (lerp(18.0 * s, 7.0 * s, sl.mn) * sl.ul.max(e)).max(th);

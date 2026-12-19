@@ -12,7 +12,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
@@ -470,11 +469,6 @@ pub unsafe fn snip() {
     crate::ezsnip::snip();
 }
 
-/// Test hook: how many images are stored.
-pub fn count() -> usize {
-    ITEMS.lock().map(|g| g.len()).unwrap_or(0)
-}
-
 
 /// Send an image to the Recycle Bin and drop it from the list.
 pub fn remove(id: u64) {
@@ -564,8 +558,7 @@ pub unsafe fn copy_image(id: u64) -> bool {
 pub fn download(id: u64) -> bool {
     let base = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
     let dir = PathBuf::from(base).join("Downloads");
-    let mut st = windows::Win32::Foundation::SYSTEMTIME::default();
-    unsafe { st = windows::Win32::System::SystemInformation::GetLocalTime() };
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     let stem = format!("EZ Image {:04}-{:02}-{:02} {:02}{:02}{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     let mut dst = dir.join(format!("{stem}.png"));
     let mut n = 2;

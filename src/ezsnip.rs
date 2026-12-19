@@ -77,7 +77,7 @@ pub unsafe fn register(hinst: HINSTANCE) {
     let classes: [(PCWSTR, unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT, HBRUSH); 5] = [
         (w!("AWMSnip"), base_proc, HBRUSH::default()),
         (w!("AWMSnipDim"), dim_proc, HBRUSH::default()),
-        (w!("AWMSnipFrame"), DefWindowProcW_, CreateSolidBrush(COLORREF(0x00ffffff))),
+        (w!("AWMSnipFrame"), def_proc, CreateSolidBrush(COLORREF(0x00ffffff))),
         (w!("AWMSnipLabel"), label_proc, HBRUSH::default()),
         (w!("AWMSnipMag"), mag_proc, HBRUSH::default()),
     ];
@@ -87,7 +87,7 @@ pub unsafe fn register(hinst: HINSTANCE) {
     }
 }
 
-unsafe extern "system" fn DefWindowProcW_(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+unsafe extern "system" fn def_proc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     DefWindowProcW(h, m, wp, lp)
 }
 

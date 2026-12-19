@@ -70,12 +70,9 @@ struct Tile {
 struct Gallery {
     hwnd: HWND,
     scale: f64,
-    edge: Edge,
-    anchor: R,
     items: Vec<Item>,
     tiles: HashMap<u64, Tile>,
     hot: Option<Hot>,
-    hot_glide: f32,
     scroll: f32,
     scroll_to: f32,
     /// a button just used shows a tick for a moment: (image, button, when)
@@ -170,12 +167,9 @@ pub unsafe fn open(anchor: R, edge: Edge, scale: f64) {
         *g.borrow_mut() = Some(Gallery {
             hwnd,
             scale,
-            edge,
-            anchor,
             items,
             tiles,
             hot: None,
-            hot_glide: 0.0,
             scroll: 0.0,
             scroll_to: 0.0,
             done: None,
@@ -333,7 +327,7 @@ fn header_btn(i: i32, w: i32, s: f64) -> (f32, f32, f32) {
 
 fn hit(g: &Gallery, px: i32, py: i32, w: i32) -> Option<Hot> {
     let s = g.scale;
-    let (tw, th, _, pad, head) = dims(s);
+    let (tw, th, _, _, head) = dims(s);
     let (px, py) = (px as f32, py as f32);
     for (i, hb) in [Hot::Snip, Hot::Pause, Hot::Clear].into_iter().enumerate() {
         let (bx, by, b) = header_btn(i as i32, w, s);

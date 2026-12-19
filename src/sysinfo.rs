@@ -33,6 +33,8 @@ pub struct Net {
     pub wifi_on: bool,
     /// the Wi-Fi networks in range, strongest first
     pub networks: Vec<WifiNet>,
+    /// the USB drives plugged in
+    pub drives: Vec<crate::usb::Drive>,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -337,6 +339,23 @@ fn feature_name(f: &str) -> String {
     .to_string()
 }
 
+/// Eject a USB drive in the background; how it went shows in the USB menu.
+pub fn eject_drive(letter: char) {
+    if let Ok(mut g) = EJECT.lock() {
+        *g = Some((letter, None));
+    }
+    std::thread::spawn(move || {
+        let r = crate::usb::eject(letter);
+        if let Ok(mut g) = EJECT.lock() {
+            *g = Some((letter, Some(r)));
+        }
+        POKE.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// The last eject: its drive, and how it went (None: still going).
+pub static EJECT: Mutex<Option<(char, Option<Result<(), String>>)>> = Mutex::new(None);
+
 // ============================================================================
 //  Wi-Fi: on/off, nearby networks, connect
 // ============================================================================
@@ -589,6 +608,7 @@ fn worker() {
                 wifi_present: wf.present,
                 wifi_on: wf.on,
                 networks: wf.nets,
+                drives: crate::usb::list(),
                 eth_up,
                 bt_present: bt.0,
                 bt_connected: bt.1,

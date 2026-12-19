@@ -209,6 +209,8 @@ enum Hit {
     Launch(usize),
     Tray(usize),
     Chevron,
+    /// the USB drives button (shown while one is plugged in)
+    Usb,
     Wifi,
     Vpn,
     Volume,
@@ -1274,7 +1276,8 @@ fn layout(bar: &Bar, sh: &Shared, cell_dip: i32) -> Layout {
         Vec::new()
     };
     let has_overflow = show_tray && sh.tray.iter().any(|t| t.overflow && !t.system && !is_vpn(t));
-    let tray_items = vis.len() + has_overflow as usize;
+    let has_usb = !sh.net.drives.is_empty();
+    let tray_items = vis.len() + has_overflow as usize + has_usb as usize;
     let trows = ((tray_items as i32) + tcols - 1) / tcols;
     let tray_len = trows * tcell;
 
@@ -1376,6 +1379,11 @@ fn layout(bar: &Bar, sh: &Shared, cell_dip: i32) -> Layout {
         let k = vis.len() as i32;
         let (col, row) = (k % tcols, k / tcols);
         items.push((m(off + col * tcell, tray_v0 + row * tcell, off + (col + 1) * tcell, tray_v0 + (row + 1) * tcell), Hit::Chevron));
+    }
+    if has_usb {
+        let k = vis.len() as i32 + has_overflow as i32;
+        let (col, row) = (k % tcols, k / tcols);
+        items.push((m(off + col * tcell, tray_v0 + row * tcell, off + (col + 1) * tcell, tray_v0 + (row + 1) * tcell), Hit::Usb));
     }
     items.extend(qs_items);
     let grip = match bar.cfg.edge {
@@ -1918,7 +1926,7 @@ fn animate(bar: &mut Bar, sh: &Shared, lay: &Layout) -> bool {
                 let q = sel_square(dr, s);
                 Some(([q.l as f32, q.t as f32, q.r as f32, q.b as f32], 6.0 * s))
             }
-            Hit::Tray(_) | Hit::Chevron => lay.items.iter().find(|(_, x)| *x == h).map(|(r, _)| (inset(*r, 1), 4.0 * s)),
+            Hit::Tray(_) | Hit::Chevron | Hit::Usb => lay.items.iter().find(|(_, x)| *x == h).map(|(r, _)| (inset(*r, 1), 4.0 * s)),
             Hit::Media | Hit::MediaPlay | Hit::MediaNext | Hit::Ez => lay.items.iter().find(|(_, x)| *x == h).map(|(r, _)| (inset(*r, 1), 6.0 * s)),
             Hit::Wifi | Hit::Vpn => Some((inset(lay.wifi, 1), 6.0 * s)),
             Hit::Volume => Some((inset(lay.vol, 1), 6.0 * s)),
@@ -2244,6 +2252,9 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, sizes: &mut HashMap<i
             }
             Hit::Chevron => {
                 cv.chevron(cx as f32, cy as f32, 14.0 * s, DIM);
+            }
+            Hit::Usb => {
+                cv.usb(cx as f32, cy as f32, 18.0 * s, TEXT);
             }
             Hit::Media => {
                 // the cover (or a note when the player gives none); a small badge shows it is paused
@@ -2927,6 +2938,10 @@ fn action_for(bar: &Bar, sh: &Shared, lay: &Layout, h: Hit, right: bool) -> Act 
             let icons: Vec<TrayIcon> = sh.tray.iter().filter(|t| t.overflow && !t.system && !is_vpn(t)).cloned().collect();
             let a = item_rect(lay, Hit::Chevron).unwrap_or_default();
             Act::Popup(Kind::Overflow, sr(a), bar.cfg.edge, bar.scale, icons)
+        }
+        (Hit::Usb, _) => {
+            let a = item_rect(lay, Hit::Usb).unwrap_or_default();
+            Act::Popup(Kind::Usb, sr(a), bar.cfg.edge, bar.scale, Vec::new())
         }
         (Hit::Wifi, false) => Act::Popup(Kind::Network, sr(lay.wifi), bar.cfg.edge, bar.scale, Vec::new()),
         (Hit::Volume, false) => Act::Popup(Kind::Volume, sr(lay.vol), bar.cfg.edge, bar.scale, Vec::new()),
@@ -3761,6 +3776,10 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                         Hit::Tray(i) => sh.tray.get(i)?.tip.lines().next().unwrap_or("").to_string(),
                         Hit::Chevron => "Hidden icons".to_string(),
+                        Hit::Usb => match sh.net.drives.len() {
+                            1 => format!("USB drive ({}:) · click to eject", sh.net.drives[0].letter),
+                            n => format!("{n} USB drives · click to eject"),
+                        },
                         Hit::Ez => "Snip · flick out for recent images".to_string(),
                         Hit::Wifi => {
                             if sh.net.wifi_up {
@@ -3963,7 +3982,7 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = KillTimer(Some(bar.hwnd), TIMER_TIP);
                     // once a tooltip/preview is up, the next one follows the pointer straight away
                     let quick = tip_visible();
-                    let tipable = matches!(new, Some(Hit::Start | Hit::Win(_) | Hit::Pin(_) | Hit::Tray(_) | Hit::Chevron | Hit::Wifi | Hit::Vpn | Hit::Volume | Hit::Clock | Hit::Media | Hit::MediaPlay | Hit::MediaNext | Hit::Ez));
+                    let tipable = matches!(new, Some(Hit::Start | Hit::Win(_) | Hit::Pin(_) | Hit::Tray(_) | Hit::Chevron | Hit::Usb | Hit::Wifi | Hit::Vpn | Hit::Volume | Hit::Clock | Hit::Media | Hit::MediaPlay | Hit::MediaNext | Hit::Ez));
                     if tipable {
                         // a card already out morphs straight to the new item; otherwise wait a moment
                         SetTimer(Some(bar.hwnd), TIMER_TIP, if quick { 30 } else { 450 }, None);

@@ -25,6 +25,8 @@ pub enum Kind {
     Overflow,
     Menu,
     Media,
+    /// the USB drives plugged in, to eject
+    Usb,
 }
 
 /// A row of the taskbar-styled context menu.
@@ -79,6 +81,10 @@ enum Act {
     Output(usize),
     /// unfold or fold the list of sound outputs
     OutputMenu,
+    /// eject the USB drive with this letter
+    Eject(char),
+    /// open the USB drive with this letter in Explorer
+    Open(char),
     /// Wi-Fi on or off
     Wifi,
     /// the Wi-Fi network at this place in the list: join it, or leave it if it is the current one
@@ -223,7 +229,7 @@ thread_local! {
     /// the volume menu's output dropdown: (open, how far it has unfolded 0..1)
     static VOL_DROP: Cell<(bool, f32)> = const { Cell::new((false, 0.0)) };
     /// the volume menu grows upwards (its bottom stays put) unless it hangs from a top bar
-    static VOL_UP: Cell<bool> = const { Cell::new(true) };
+    static GROW_UP: Cell<bool> = const { Cell::new(true) };
 }
 
 const VOL_ROW: i32 = 34; // a row of the output list (dip)
@@ -257,16 +263,43 @@ unsafe fn volume_fit(p: &mut Pop) -> bool {
         }
         VOL_DROP.with(|v| v.set((open, e)));
     }
-    let h = (volume_layout(e).3 as f64 * p.scale).round() as i32;
+    resize_to(p, (volume_layout(e).3 as f64 * p.scale).round() as i32);
+    moving
+}
+
+/// Make the popup `h` px tall, growing away from the bar.
+unsafe fn resize_to(p: &mut Pop, h: i32) {
     if h != p.h {
         let mut wr = RECT::default();
         let _ = GetWindowRect(p.hwnd, &mut wr);
-        let y = if VOL_UP.with(|u| u.get()) { wr.bottom - h } else { wr.top };
+        let y = if GROW_UP.with(|u| u.get()) { wr.bottom - h } else { wr.top };
         p.back.free();
         p.back = Back::new(p.w, h);
         p.h = h;
         let _ = SetWindowPos(p.hwnd, None, wr.left, y, p.w, h, SWP_NOZORDER | SWP_NOACTIVATE);
     }
+}
+
+/// The USB menu's height (dip) for `n` drives (an empty menu says they are all ejected).
+fn usb_h(n: usize) -> f32 {
+    (52 + n.max(1) as i32 * USB_ROW + 40) as f32
+}
+
+const USB_ROW: i32 = 56;
+
+thread_local! {
+    /// the USB menu's height (dip), gliding to fit its drives
+    static USB_H: Cell<f32> = const { Cell::new(0.0) };
+}
+
+/// The USB menu: glide its height to fit the drives. True while it is still moving.
+unsafe fn usb_fit(p: &mut Pop) -> bool {
+    let target = usb_h(sysinfo::net().drives.len());
+    let mut h = USB_H.with(|v| v.get());
+    let moving = (target - h).abs() > 0.5;
+    h = if moving { h + (target - h) * 0.3 } else { target };
+    USB_H.with(|v| v.set(h));
+    resize_to(p, (h as f64 * p.scale).round() as i32);
     moving
 }
 
@@ -277,6 +310,7 @@ fn size_dip(kind: Kind, n_icons: usize) -> (i32, i32) {
         Kind::Panel => (332, 262),
         Kind::Menu => (0, 0),
         Kind::Media => (320, 200),
+        Kind::Usb => (320, usb_h(crate::sysinfo::net().drives.len()) as i32),
         Kind::Overflow => {
             let cols = n_icons.clamp(1, 6) as i32;
             let rows = ((n_icons as i32) + cols - 1) / cols.max(1);
@@ -291,7 +325,13 @@ pub unsafe fn open(kind: Kind, anchor: R, edge: Edge, scale: f64, icons: Vec<Tra
     if kind == Kind::Volume {
         crate::sysinfo::read_outputs();
         VOL_DROP.with(|v| v.set((false, 0.0)));
-        VOL_UP.with(|u| u.set(edge != Edge::Top));
+    }
+    GROW_UP.with(|u| u.set(edge != Edge::Top));
+    if kind == Kind::Usb {
+        USB_H.with(|v| v.set(usb_h(sysinfo::net().drives.len())));
+        if let Ok(mut g) = sysinfo::EJECT.lock() {
+            *g = None;
+        }
     }
     if kind == Kind::Network {
         crate::sysinfo::wifi_scan();
@@ -447,7 +487,11 @@ fn with_pop<T>(f: impl FnOnce(&mut Pop) -> T) -> Option<T> {
 unsafe fn paint(p: &mut Pop, hdc: HDC) {
     let s = p.scale as f32;
     let d = |v: f32| (v * s).round() as i32;
-    let fit_busy = p.kind == Kind::Volume && volume_fit(p);
+    let fit_busy = match p.kind {
+        Kind::Volume => volume_fit(p),
+        Kind::Usb => usb_fit(p),
+        _ => false,
+    };
     let cv = p.back.canvas();
     cv.fill(R { l: 0, t: 0, r: p.w, b: p.h }, BORDER);
     // rounded to match the window shape (popfx), with a 1px border following the curve
@@ -823,6 +867,54 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
             cv.rrect(link, d(6.0) as f32, if is_hot(idx) { CARD_HOT } else { CARD }, 1.0);
             text(dc, p.f_small, "Sound settings", link, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             p.widgets.push(Widget { r: link, act: Act::Uri("ms-settings:sound") });
+        }
+        Kind::Usb => {
+            text(dc, p.f_med, "USB drives", R { l: pad + d(4.0), t: d(14.0), r: p.w - pad, b: d(44.0) }, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            let ej = sysinfo::EJECT.lock().ok().and_then(|g| g.clone());
+            let top = d(52.0);
+            if net.drives.is_empty() {
+                let r = R { l: pad, t: top, r: p.w - pad, b: top + d(USB_ROW as f32 - 6.0) };
+                let msg = match &ej {
+                    Some((l, Some(Ok(())))) => format!("{l}: is safe to remove now"),
+                    _ => "No USB drives plugged in".to_string(),
+                };
+                text(dc, p.f_small, &msg, r, DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            for (i, dr) in net.drives.iter().enumerate() {
+                let t = top + d((i as i32 * USB_ROW) as f32);
+                let r = R { l: pad, t, r: p.w - pad, b: t + d(USB_ROW as f32 - 6.0) };
+                cv.rrect(r, d(8.0) as f32, CARD, 1.0);
+                let rc = (r.t + r.b) / 2;
+                cv.usb((r.l + d(22.0)) as f32, rc as f32, d(22.0) as f32, TEXT);
+                let name = if dr.label.is_empty() { "USB drive".to_string() } else { dr.label.clone() };
+                // the eject button
+                let b = R { l: r.r - d(78.0), t: rc - d(15.0), r: r.r - d(8.0), b: rc + d(15.0) };
+                let ejecting = matches!(&ej, Some((l, None)) if *l == dr.letter);
+                let idx = p.widgets.len();
+                cv.rrect(b, d(6.0) as f32, if is_hot(idx) && !ejecting { c(96, 96, 96) } else { c(74, 74, 74) }, 1.0);
+                text(dc, p.f_small, if ejecting { "Ejecting\u{2026}" } else { "Eject" }, b, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                if !ejecting {
+                    p.widgets.push(Widget { r: b, act: Act::Eject(dr.letter) });
+                }
+                let nx = r.l + d(44.0);
+                text(dc, p.f_med, &format!("{name} ({}:)", dr.letter), R { l: nx, t: r.t + d(4.0), r: b.l - d(8.0), b: rc + d(1.0) }, TEXT, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+                let sub = match &ej {
+                    Some((l, Some(Err(e)))) if *l == dr.letter => e.clone(),
+                    _ => crate::usb::sizes(dr),
+                };
+                let col = if sub == crate::usb::sizes(dr) { DIM } else { c(255, 150, 140) };
+                text(dc, p.f_small, &sub, R { l: nx, t: rc + d(1.0), r: b.l - d(8.0), b: r.b - d(4.0) }, col, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+            }
+            // the drive's files
+            let n = net.drives.len().max(1) as i32;
+            let lt = top + d((n * USB_ROW) as f32) + d(2.0);
+            let link = R { l: pad, t: lt, r: p.w - pad, b: lt + d(28.0) };
+            if let Some(first) = net.drives.first() {
+                let idx = p.widgets.len();
+                cv.rrect(link, d(6.0) as f32, if is_hot(idx) { CARD_HOT } else { CARD }, 1.0);
+                text(dc, p.f_small, &format!("Open {}:", first.letter), link, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                p.widgets.push(Widget { r: link, act: Act::Open(first.letter) });
+            }
         }
         Kind::Panel => {
             let gap = d(8.0);
@@ -1206,6 +1298,11 @@ unsafe extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         }
                         // picked: the list folds back up
                         VOL_DROP.with(|v| v.set((false, v.get().1)));
+                    }
+                    Act::Eject(l) => sysinfo::eject_drive(l),
+                    Act::Open(l) => {
+                        sysinfo::open_uri(&format!("{l}:\\"));
+                        dismiss_me(hwnd);
                     }
                     Act::OutputMenu => VOL_DROP.with(|v| {
                         let (open, e) = v.get();

@@ -34,6 +34,7 @@ Everything moves smoothly: popups, menus and buttons slide and fade in and out, 
 2. AWM appears in the tray as its star. **Right-click the star** for Settings, where every part can
    be switched on or off.
 3. That's it. AWM starts with Windows from then on (you can switch that off in Settings).
+   On its first run, AWM's taskbar starts with the apps you had pinned to the Windows taskbar.
 
 **Back to normal in one click:** right-click the star and pick **Turn AWM off**. The Windows
 taskbar comes back, and the star turns grey and stays in the tray so you can turn AWM on again.

@@ -538,7 +538,19 @@ pub fn init(inst: HINSTANCE, cfg: &Cfg) {
                 locked: cfg.tb_locked,
             })
         });
-        SH.with(|s| *s.borrow_mut() = Some(Shared { pins: parse_pins(&cfg.pins), ..Shared::default() }));
+        let mut pins = parse_pins(&cfg.pins);
+        if !cfg.pins_imported {
+            // first run: start with the apps pinned to the Windows taskbar
+            if pins.is_empty() {
+                pins = crate::startup::windows_pins();
+                log(&format!("taskbar: copied {} pins from the Windows taskbar", pins.len()));
+                if !pins.is_empty() {
+                    save_pins(&pins);
+                }
+            }
+            config::ini_set("pins_imported", "true");
+        }
+        SH.with(|s| *s.borrow_mut() = Some(Shared { pins, ..Shared::default() }));
         QS_ORDER.with(|o| *o.borrow_mut() = parse_qs(&cfg.qs_order));
         if cfg.taskbar_enabled {
             create_all();
@@ -3420,6 +3432,11 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             crate::traysvc::start(); // test: host the tray as on Windows 11
         } else if wp.0 == usize::MAX - 8 {
             crate::traysvc::stop();
+        } else if wp.0 == usize::MAX - 12 {
+            // test: what a first run would copy from the Windows taskbar (changes nothing)
+            let p = crate::startup::windows_pins();
+            let names: Vec<String> = p.iter().map(|x| x.rsplit('\\').next().unwrap_or(x).to_string()).collect();
+            log(&format!("taskbar: Windows pins ({}): {}", p.len(), names.join(", ")));
         } else if wp.0 == usize::MAX - 10 {
             crate::traysvc::DEBUG.with(|d| d.set(!d.get()));
         } else if wp.0 == usize::MAX - 9 {

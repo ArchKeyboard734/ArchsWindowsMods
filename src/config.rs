@@ -33,6 +33,8 @@ pub struct Cfg {
     pub bars: String,
     /// Pinned apps: full exe paths separated by '|'.
     pub pins: String,
+    /// The Windows taskbar's pins were copied (first run only; unpinning all later keeps it empty)
+    pub pins_imported: bool,
     /// The taskbar's quick-settings order, top to bottom (media, ez, net, vol).
     pub qs_order: String,
     /// Default bar thickness in 96-dpi pixels. Layers = how many icon cells fit across it.
@@ -92,6 +94,7 @@ impl Default for Cfg {
             taskbar_enabled: true,
             bars: String::new(),
             pins: String::new(),
+            pins_imported: false,
             qs_order: String::new(),
             tb_thickness: 112,
             tb_cell: 48,
@@ -145,6 +148,7 @@ impl Cfg {
             "taskbar" => self.taskbar_enabled = b,
             "bars" => self.bars = v.to_string(),
             "pins" => self.pins = v.to_string(),
+            "pins_imported" => self.pins_imported = b,
             "qs_order" => self.qs_order = v.to_string(),
             "tb_thickness" => f.map(|x| self.tb_thickness = x as i32).unwrap_or(()),
             "tb_cell" => f.map(|x| self.tb_cell = (x as i32).max(24)).unwrap_or(()),

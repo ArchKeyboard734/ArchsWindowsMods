@@ -108,3 +108,70 @@ pub fn ensure_shortcut() {
         }
     }
 }
+
+/// The apps pinned to the Windows taskbar, in their order there, as exe paths: for AWM's first
+/// run, so its taskbar starts with the same pins. Windows keeps each pin as a shortcut in
+/// "User Pinned\TaskBar"; their order is in the Taskband "Favorites" value, which holds the
+/// shortcuts' names. Pins without an exe behind them (some Store apps) are left out.
+pub fn windows_pins() -> Vec<String> {
+    use windows::core::Interface;
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    let Ok(appdata) = std::env::var("APPDATA") else { return Vec::new() };
+    let dir = std::path::PathBuf::from(appdata).join("Microsoft\\Internet Explorer\\Quick Launch\\User Pinned\\TaskBar");
+    let Ok(rd) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut links: Vec<(String, std::path::PathBuf)> = rd
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|x| x.eq_ignore_ascii_case("lnk")).unwrap_or(false))
+        .map(|p| (p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), p))
+        .collect();
+    // the taskbar's order: where each shortcut's name first appears in "Favorites"
+    let fav = favorites_text().to_lowercase();
+    links.sort_by_key(|(name, _)| fav.find(&name.to_lowercase()).unwrap_or(usize::MAX));
+    let mut pins: Vec<String> = Vec::new();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        for (_, lnk) in links {
+            let Ok(link) = CoCreateInstance::<_, IShellLinkW>(&ShellLink, None, CLSCTX_INPROC_SERVER) else { continue };
+            let Ok(pf) = link.cast::<IPersistFile>() else { continue };
+            let p: Vec<u16> = lnk.to_string_lossy().encode_utf16().chain(std::iter::once(0)).collect();
+            if pf.Load(PCWSTR(p.as_ptr()), STGM_READ).is_err() {
+                continue;
+            }
+            let mut buf = [0u16; 520];
+            if link.GetPath(&mut buf, std::ptr::null_mut(), 0).is_err() {
+                continue;
+            }
+            let n = buf.iter().position(|c| *c == 0).unwrap_or(0);
+            let target = String::from_utf16_lossy(&buf[..n]);
+            let is_exe = target.to_lowercase().ends_with(".exe");
+            if is_exe && std::path::Path::new(&target).exists() && !pins.iter().any(|q| q.eq_ignore_ascii_case(&target)) {
+                pins.push(target);
+            }
+        }
+    }
+    pins
+}
+
+/// HKCU\...\Explorer\Taskband "Favorites" read as UTF-16 text (it is binary, but the pinned
+/// shortcuts' file names are in it as UTF-16).
+fn favorites_text() -> String {
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Taskband"), Some(0), KEY_READ, &mut key) != ERROR_SUCCESS {
+            return String::new();
+        }
+        let mut len = 0u32;
+        let _ = RegQueryValueExW(key, w!("Favorites"), None, None, None, Some(&mut len));
+        let mut data = vec![0u8; len as usize];
+        let ok = len > 0 && RegQueryValueExW(key, w!("Favorites"), None, None, Some(data.as_mut_ptr()), Some(&mut len)) == ERROR_SUCCESS;
+        let _ = RegCloseKey(key);
+        if !ok {
+            return String::new();
+        }
+        // read it at both byte alignments, so a name starting at an odd offset is found too
+        let text = |b: &[u8]| String::from_utf16_lossy(&b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect::<Vec<u16>>());
+        format!("{}\u{0}{}", text(&data), text(data.get(1..).unwrap_or(&[])))
+    }
+}

@@ -816,6 +816,19 @@ unsafe extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == AIM_TIMER => {
+            let _ = KillTimer(Some(hwnd), AIM_TIMER);
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            if pt.x >= wr.left && pt.x < wr.right && pt.y >= wr.top && pt.y < wr.bottom {
+                AIM_OFF.with(|a| a.set(true));
+                let lp = (((pt.y - wr.top) as u16 as isize) << 16) | (pt.x - wr.left) as u16 as isize;
+                let _ = SendMessageW(hwnd, WM_MOUSEMOVE, Some(WPARAM(0)), Some(LPARAM(lp)));
+            }
+            LRESULT(0)
+        }
         WM_TIMER => {
             if wp.0 == 2 {
                 let _ = KillTimer(Some(hwnd), 2);
@@ -873,6 +886,36 @@ unsafe extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 Some((id, it.sub.clone(), w.r, p.scale))
             })
             .flatten();
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let here = ((wr.left + x) as f32, (wr.top + y) as f32);
+            let skip_aim = AIM_OFF.with(|a| a.replace(false));
+            let open = sub_parent();
+            let switching = open.is_some() && want.as_ref().map(|w| Some(w.0) != open).unwrap_or(true);
+            let held = switching && !skip_aim && aiming(wr, here);
+            TRAIL.with(|t| {
+                let mut t = t.borrow_mut();
+                t.push(here);
+                if t.len() > 3 {
+                    t.remove(0);
+                }
+            });
+            if held {
+                // keep the open submenu's row lit, and look again once the pointer rests
+                if let Some(pid) = open {
+                    with_pop(|p| {
+                        let i = p.widgets.iter().position(|w| matches!(w.act, Act::Menu(id) if id == pid));
+                        p.hover = i;
+                        if i.is_some() {
+                            p.last = i;
+                        }
+                    });
+                }
+                SetTimer(Some(hwnd), AIM_TIMER, AIM_PAUSE_MS, None);
+                let _ = InvalidateRect(Some(hwnd), None, false);
+                return LRESULT(0);
+            }
+            let _ = KillTimer(Some(hwnd), AIM_TIMER);
             match want {
                 Some((id, sub, r, scale)) if !sub.is_empty() => {
                     let mut wr = RECT::default();
@@ -1067,6 +1110,37 @@ fn close_sub() {
 
 fn sub_parent() -> Option<usize> {
     SUB.with(|s| s.borrow().as_ref().map(|x| x.parent))
+}
+
+/// The pointer's last few spots on the menu (screen px), for heading-toward-the-submenu.
+const AIM_TIMER: usize = 3;
+const AIM_PAUSE_MS: u32 = 250;
+thread_local! {
+    static TRAIL: RefCell<Vec<(f32, f32)>> = const { RefCell::new(Vec::new()) };
+    static AIM_OFF: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Heading for the open submenu ("menu aim"): the pointer is inside the triangle from where it
+/// was a moment ago to the submenu's two near corners, so the rows it crosses on the way don't
+/// take the submenu away.
+unsafe fn aiming(menu: RECT, p: (f32, f32)) -> bool {
+    let Some(sr) = SUB.with(|s| s.borrow().as_ref().map(|x| x.hwnd)).map(|h| {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(h, &mut r);
+        r
+    }) else {
+        return false;
+    };
+    let from = TRAIL.with(|t| t.borrow().first().copied());
+    let Some(a) = from else { return false };
+    // the submenu's side that faces the menu
+    let nx = if sr.left >= (menu.left + menu.right) / 2 { sr.left } else { sr.right } as f32;
+    let (b, c) = ((nx, sr.top as f32 - 4.0), (nx, sr.bottom as f32 + 4.0));
+    let side = |p: (f32, f32), q: (f32, f32), r: (f32, f32)| (q.0 - p.0) * (r.1 - p.1) - (q.1 - p.1) * (r.0 - p.0);
+    let (d1, d2, d3) = (side(a, b, p), side(b, c, p), side(c, a, p));
+    let neg = d1 < 0.0 || d2 < 0.0 || d3 < 0.0;
+    let pos = d1 > 0.0 || d2 > 0.0 || d3 > 0.0;
+    !(neg && pos) && (p.0 - a.0).abs() + (p.1 - a.1).abs() > 0.5
 }
 
 /// Open `items` beside the main menu's row `row` (screen coordinates).

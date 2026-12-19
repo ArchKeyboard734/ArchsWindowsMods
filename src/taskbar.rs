@@ -1447,7 +1447,7 @@ fn animate(bar: &mut Bar, sh: &Shared, lay: &Layout) -> bool {
         d.retain(|(_, t)| now - t < 5000.0);
         d.extend(opened.into_iter().map(|p| (p, now)));
     });
-    if LAUNCHING.with(|l| !l.borrow().is_empty()) || crate::progress::any() || attention_busy(now) {
+    if LAUNCHING.with(|l| !l.borrow().is_empty()) || crate::progress::any() || crate::progress::overlay_busy(now) || attention_busy(now) {
         busy = true;
     }
     PROG_SHOWN.with(|ps| {
@@ -1851,8 +1851,15 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, sizes: &mut HashMap<i
     // the clock text shrinks to fit a narrow bar
     let avail = lay.clock.w() as f32 - 4.0 * s;
     let narrow = avail < 84.0 * s;
-    let time_px = ((avail / 2.9).min(30.0 * s).max(12.0)) as i32;
     let date_px = ((avail / if narrow { 3.8 } else { 6.9 }).min(13.0 * s).max(9.0)) as i32;
+    // a horizontal bar: the time also fits its height (the digits, the gap and the date, with
+    // room above and below), so a 1-wide bar doesn't cut the time off
+    let fit_h = if bar.cfg.edge.vertical() {
+        f32::MAX
+    } else {
+        (lay.clock.h() as f32 - 2.0 * 6.0 * s - lay.clock_gap - CAP as f32 * date_px as f32) / CAP as f32
+    };
+    let time_px = ((avail / 2.9).min(30.0 * s).min(fit_h).max(12.0)) as i32;
     if bar.fonts.map(|f| f.0 != time_px || f.1 != date_px).unwrap_or(true) {
         if let Some((_, _, a, b)) = bar.fonts {
             let _ = DeleteObject(HGDIOBJ(a as *mut c_void));
@@ -1961,6 +1968,15 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, sizes: &mut HashMap<i
                     }
                     // centred in the cell, so it sits dead centre in the selector square
                     draw_app_icon(&cv, dc, sizes, sl.icon, sl.letter, cx, cy, s, f_time);
+                    // the app's overlay badge (Discord's unread count...) on the icon's bottom-right corner
+                    if let Hit::Win(h) = hit {
+                        if let Some((ov, sc)) = crate::progress::overlay(*h, now_ms()) {
+                            let isz = if sl.icon != 0 { icon_px(sizes, sl.icon) } else { (30.0 * s) as i32 };
+                            let osz = ((16.0 * s) * sc).round().max(1.0) as i32;
+                            let (ox, oy) = (cx + isz / 2 - (6.0 * s) as i32, cy + isz / 2 - (6.0 * s) as i32);
+                            let _ = DrawIconEx(dc, ox - osz / 2, oy - osz / 2, HICON(ov as *mut c_void), osz, osz, 0, None, DI_NORMAL);
+                        }
+                    }
                     // underlines: a new app is a dot that rises from below the icon and widens;
                     // the white line grows/fades in, the grey one is its smaller, faded sibling
                     let by = dr.b - line_h - (5.0 * s) as i32;
@@ -2138,7 +2154,8 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, sizes: &mut HashMap<i
     let date = options.iter().find(|o| fits(o)).unwrap_or(&options[3]).clone();
     let ck = lay.clock;
     if ck.w() > 0 && ck.h() > 0 {
-        if bar.cfg.edge.vertical() {
+        {
+            let vertical = bar.cfg.edge.vertical();
             // placed by the digits' own height (not the font's line box): even padding all round
             let metrics = |f: isize| {
                 let old = SelectObject(dc, HGDIOBJ(f as *mut c_void));
@@ -2150,7 +2167,8 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, sizes: &mut HashMap<i
             };
             let (asc_t, h_t, cap_t) = metrics(f_time);
             let (asc_d, h_d, cap_d) = metrics(f_date);
-            let vis = (ck.t + lay.clock_top) as f32;
+            // vertical bars: from the top of the clock's cell; horizontal ones: centred in the bar
+            let vis = if vertical { (ck.t + lay.clock_top) as f32 } else { ck.t as f32 + (ck.h() as f32 - (cap_t + lay.clock_gap + cap_d)) / 2.0 };
             let tt = (vis - asc_t + cap_t).round() as i32;
             text(dc, f_time, &time, R { l: ck.l, t: tt, r: ck.r, b: tt + h_t }, c(255, 255, 255), DT_CENTER | DT_TOP | DT_SINGLELINE);
             let dvis = vis + cap_t + lay.clock_gap;
@@ -2162,14 +2180,10 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, sizes: &mut HashMap<i
             let mut sz = SIZE::default();
             let _ = GetTextExtentPoint32W(dc, &wd, &mut sz);
             SelectObject(dc, old);
-            if sz.cx != bar.date_w {
+            if vertical && sz.cx != bar.date_w {
                 bar.date_w = sz.cx;
                 let _ = InvalidateRect(Some(bar.hwnd), None, false);
             }
-        } else {
-            let time_h = (ck.h() * 11) / 20;
-        text(dc, f_time, &time, R { l: ck.l, t: ck.t, r: ck.r, b: ck.t + time_h }, c(255, 255, 255), DT_CENTER | DT_BOTTOM | DT_SINGLELINE);
-        text(dc, f_date, &date, R { l: ck.l, t: ck.t + time_h, r: ck.r, b: ck.b }, DIM, DT_CENTER | DT_TOP | DT_SINGLELINE);
         }
     }
 

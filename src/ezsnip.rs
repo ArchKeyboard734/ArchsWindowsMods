@@ -253,7 +253,10 @@ unsafe fn window_rects(vx: i32, vy: i32) -> Vec<RECT> {
         let overlay = ex & WS_EX_LAYERED.0 != 0
             && ex & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
             && mons.iter().any(|m| wr.left <= m.full.l && wr.top <= m.full.t && wr.right >= m.full.r && wr.bottom >= m.full.b);
-        if !ours && !overlay && style & WS_VISIBLE.0 != 0 && style & WS_MINIMIZE.0 == 0 && cloaked == 0 && ex & WS_EX_TRANSPARENT.0 == 0 {
+        let covers_all = mons.len() > 1 && mons.iter().all(|m| wr.left <= m.full.l && wr.top <= m.full.t && wr.right >= m.full.r && wr.bottom >= m.full.b);
+        // the desktop spans every screen; each screen is offered on its own instead (below)
+        let desktop = cls == "Progman" || cls == "WorkerW" || covers_all;
+        if !ours && !desktop && !overlay && style & WS_VISIBLE.0 != 0 && style & WS_MINIMIZE.0 == 0 && cloaked == 0 && ex & WS_EX_TRANSPARENT.0 == 0 {
             let mut r = RECT::default();
             if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut RECT as *mut c_void, 16).is_err() {
                 let _ = GetWindowRect(h, &mut r);
@@ -266,6 +269,10 @@ unsafe fn window_rects(vx: i32, vy: i32) -> Vec<RECT> {
         if v.len() > 300 {
             break;
         }
+    }
+    // under everything: the bare screen the cursor is on
+    for m in &mons {
+        v.push(RECT { left: m.full.l - vx, top: m.full.t - vy, right: m.full.r - vx, bottom: m.full.b - vy });
     }
     v
 }

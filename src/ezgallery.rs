@@ -718,6 +718,7 @@ struct View {
     px: Vec<u32>,
     w: i32,
     h: i32,
+    b: i32, // the white border round the picture (outside it, so no pixel is hidden)
 }
 
 thread_local! {
@@ -740,13 +741,16 @@ unsafe fn view(id: u64) {
     let mon = mons.get(best_monitor(&mons, R { l: gr.left, t: gr.top, r: gr.right, b: gr.bottom })).map(|m| m.work).unwrap_or_default();
     let m = (24.0 * scale) as i32;
     let Some((px, w, h)) = ezimage::fitted(id, mon.w() - 2 * m, mon.h() - 2 * m) else { return };
-    let (x, y) = (mon.l + (mon.w() - w) / 2, mon.t + (mon.h() - h) / 2);
+    // the same thin white line the editor draws round its crop, so the snip's edge is clear
+    // against whatever is behind it
+    let b = ((1.5 * scale).round() as i32).max(1);
+    let (x, y) = (mon.l + (mon.w() - w) / 2 - b, mon.t + (mon.h() - h) / 2 - b);
     let hinst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
-    let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, w!("AWMEzView"), w!("EZ Image"), WS_POPUP, x, y, w, h, None, None, Some(hinst), None) else {
+    let Ok(hwnd) = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_LAYERED, w!("AWMEzView"), w!("EZ Image"), WS_POPUP, x, y, w + 2 * b, h + 2 * b, None, None, Some(hinst), None) else {
         return;
     };
     let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-    if let Some(old) = VIEW.with(|v| v.borrow_mut().replace(View { hwnd, px, w, h })) {
+    if let Some(old) = VIEW.with(|v| v.borrow_mut().replace(View { hwnd, px, w, h, b })) {
         popfx::dismiss(old.hwnd);
     }
     // unfolds from the middle of the tile it came from
@@ -775,16 +779,18 @@ unsafe extern "system" fn view_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let _ = EndPaint(hwnd, &ps);
             VIEW.with(|v| {
                 if let Some(v) = v.borrow().as_ref().filter(|v| v.hwnd == hwnd) {
-                    let back = Back::new(v.w, v.h);
+                    let (ww, wh) = (v.w + 2 * v.b, v.h + 2 * v.b);
+                    let back = Back::new(ww, wh);
                     let cv = back.canvas();
+                    cv.fill(R { l: 0, t: 0, r: ww, b: wh }, c(250, 250, 250));
                     // transparent parts show on the popup grey
-                    cv.fill(R { l: 0, t: 0, r: v.w, b: v.h }, BG);
+                    cv.fill(R { l: v.b, t: v.b, r: v.b + v.w, b: v.b + v.h }, BG);
                     for j in 0..v.h {
                         for i in 0..v.w {
                             let p = v.px[(j * v.w + i) as usize];
                             let a = (p >> 24) as f32 / 255.0;
                             if a > 0.0 {
-                                cv.blend(i, j, p & 0x00FF_FFFF, a);
+                                cv.blend(i + v.b, j + v.b, p & 0x00FF_FFFF, a);
                             }
                         }
                     }

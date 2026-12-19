@@ -77,6 +77,8 @@ enum Act {
     Tray(isize, u32),
     /// switch to the sound output at this place in the list
     Output(usize),
+    /// unfold or fold the list of sound outputs
+    OutputMenu,
     /// Wi-Fi on or off
     Wifi,
     /// the Wi-Fi network at this place in the list: join it, or leave it if it is the current one
@@ -195,7 +197,7 @@ const WIFI_ROW_H: i32 = 38;
 /// The height (dip) the Wi-Fi list adds to the network menu: none on a PC without Wi-Fi.
 fn wifi_list_h() -> i32 {
     if crate::sysinfo::net().wifi_present {
-        24 + WIFI_ROWS * WIFI_ROW_H + 8
+        46 + WIFI_ROWS * WIFI_ROW_H + 8
     } else {
         0
     }
@@ -217,22 +219,61 @@ fn wifi_shown_on(net: &crate::sysinfo::Net) -> bool {
     }
 }
 
-/// The volume menu, in dip: (outputs list top, row height, settings link top, height).
-fn volume_layout() -> (i32, i32, i32, i32) {
+thread_local! {
+    /// the volume menu's output dropdown: (open, how far it has unfolded 0..1)
+    static VOL_DROP: Cell<(bool, f32)> = const { Cell::new((false, 0.0)) };
+    /// the volume menu grows upwards (its bottom stays put) unless it hangs from a top bar
+    static VOL_UP: Cell<bool> = const { Cell::new(true) };
+}
+
+const VOL_ROW: i32 = 34; // a row of the output list (dip)
+
+/// The volume menu with its output dropdown unfolded `e` (0..1), in dip:
+/// (list height now, slider row top, settings link top, height).
+fn volume_layout(e: f32) -> (i32, i32, i32, i32) {
     let n = crate::sysinfo::outputs().len() as i32;
-    let row = 34;
     if n == 0 {
-        return (0, row, 62, 104);
+        return (0, 16, 62, 104);
     }
-    let list = 82;
-    let link = list + n * row + 8;
-    (list, row, link, link + 28 + 14)
+    // the dropdown button (16..52), the list under it, then the slider and the link
+    let list = ((n * VOL_ROW + 4) as f32 * e).round() as i32;
+    let slider = 60 + list;
+    let link = slider + 52;
+    (list, slider, link, link + 28 + 14)
+}
+
+/// The volume menu: unfold or fold its output list a step, and size the window to match
+/// (it grows away from the bar). True while it is still moving.
+unsafe fn volume_fit(p: &mut Pop) -> bool {
+    let (open, mut e) = VOL_DROP.with(|v| v.get());
+    let target = if open { 1.0 } else { 0.0 };
+    let mut moving = false;
+    if e != target {
+        e += (target - e) * 0.3;
+        if (target - e).abs() < 0.01 {
+            e = target;
+        } else {
+            moving = true;
+        }
+        VOL_DROP.with(|v| v.set((open, e)));
+    }
+    let h = (volume_layout(e).3 as f64 * p.scale).round() as i32;
+    if h != p.h {
+        let mut wr = RECT::default();
+        let _ = GetWindowRect(p.hwnd, &mut wr);
+        let y = if VOL_UP.with(|u| u.get()) { wr.bottom - h } else { wr.top };
+        p.back.free();
+        p.back = Back::new(p.w, h);
+        p.h = h;
+        let _ = SetWindowPos(p.hwnd, None, wr.left, y, p.w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    moving
 }
 
 fn size_dip(kind: Kind, n_icons: usize) -> (i32, i32) {
     match kind {
         Kind::Network => (320, if crate::sysinfo::vpn_installed() { 296 } else { 110 } + wifi_list_h()),
-        Kind::Volume => (300, volume_layout().3),
+        Kind::Volume => (300, volume_layout(0.0).3),
         Kind::Panel => (332, 262),
         Kind::Menu => (0, 0),
         Kind::Media => (320, 200),
@@ -249,6 +290,8 @@ pub unsafe fn open(kind: Kind, anchor: R, edge: Edge, scale: f64, icons: Vec<Tra
     close();
     if kind == Kind::Volume {
         crate::sysinfo::read_outputs();
+        VOL_DROP.with(|v| v.set((false, 0.0)));
+        VOL_UP.with(|u| u.set(edge != Edge::Top));
     }
     if kind == Kind::Network {
         crate::sysinfo::wifi_scan();
@@ -404,6 +447,7 @@ fn with_pop<T>(f: impl FnOnce(&mut Pop) -> T) -> Option<T> {
 unsafe fn paint(p: &mut Pop, hdc: HDC) {
     let s = p.scale as f32;
     let d = |v: f32| (v * s).round() as i32;
+    let fit_busy = p.kind == Kind::Volume && volume_fit(p);
     let cv = p.back.canvas();
     cv.fill(R { l: 0, t: 0, r: p.w, b: p.h }, BORDER);
     // rounded to match the window shape (popfx), with a 1px border following the curve
@@ -424,7 +468,7 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
     let dt = if p.hov_t == 0.0 { 16.0 } else { (now - p.hov_t).clamp(0.0, 50.0) } as f32;
     p.hov_t = now;
     let k = |tau: f32| 1.0 - (-dt / tau).exp();
-    let mut busy = false;
+    let mut busy = fit_busy;
     // the slider knob glides to the volume (closely behind the pointer while dragging)
     let target_v = if p.dragging { p.drag_v } else if audio.muted { 0.0 } else { audio.vol };
     if p.sv < 0.0 {
@@ -583,7 +627,7 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
                 cv.wifi((pad + d(18.0)) as f32, cy as f32, d(34.0) as f32, 0, DIM, c(70, 70, 70), true);
             }
             let tx = pad + d(48.0);
-            let tr = if net.wifi_present { p.w - pad - d(60.0) } else { p.w - pad };
+            let tr = p.w - pad;
             text(dc, p.f_med, &title, R { l: tx, t: cy - d(20.0), r: tr, b: cy }, TEXT, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
             text(dc, p.f_small, &sub, R { l: tx, t: cy, r: tr, b: cy + d(20.0) }, DIM, DT_LEFT | DT_TOP | DT_SINGLELINE);
             // Wi-Fi: its switch, and the networks in range
@@ -602,8 +646,16 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
                     k.set(v);
                     v
                 });
+                // its own row under the connection, so it is clearly about Wi-Fi only (Ethernet
+                // stays as it is)
+                let lt = d(64.0);
+                let wr = R { l: pad, t: lt, r: p.w - pad, b: lt + d(40.0) };
+                cv.rrect(wr, d(8.0) as f32, CARD, 1.0);
+                let wcy = (wr.t + wr.b) / 2;
+                text(dc, p.f_med, "Wi-Fi", R { l: wr.l + d(12.0), t: wr.t, r: wr.r - d(60.0), b: wr.b }, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
                 let (sw, sh) = (d(40.0), d(22.0));
-                let sr = R { l: p.w - pad - sw - d(4.0), t: cy - sh / 2, r: p.w - pad - d(4.0), b: cy + sh / 2 };
+                let sr = R { l: wr.r - d(10.0) - sw, t: wcy - sh / 2, r: wr.r - d(10.0), b: wcy + sh / 2 };
+                let cy = wcy;
                 let mixc = |a: Col, b: Col, t: f32| {
                     let ch = |s: u32| ((((a >> s) & 255) as f32 + (((b >> s) & 255) as f32 - ((a >> s) & 255) as f32) * t).round() as u32) << s;
                     ch(16) | ch(8) | ch(0)
@@ -611,10 +663,8 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
                 cv.rrect(sr, sh as f32 / 2.0, mixc(c(78, 78, 78), ON, kv), 1.0);
                 let kx = sr.l as f32 + sh as f32 / 2.0 + kv * (sw - sh) as f32;
                 cv.disc(kx, cy as f32, sh as f32 / 2.0 - 3.0 * s, mixc(c(196, 196, 196), c(36, 36, 36), kv), 1.0);
-                p.widgets.push(Widget { r: R { l: sr.l - d(6.0), t: sr.t - d(6.0), r: sr.r + d(4.0), b: sr.b + d(6.0) }, act: Act::Wifi });
-                let lt = d(64.0);
-                text(dc, p.f_small, "Wi-Fi networks", R { l: pad + d(4.0), t: lt, r: p.w - pad, b: lt + d(20.0) }, DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-                let top = lt + d(24.0);
+                p.widgets.push(Widget { r: wr, act: Act::Wifi });
+                let top = wr.b + d(6.0);
                 if !on {
                     text(dc, p.f_small, "Wi-Fi is off", R { l: pad, t: top, r: p.w - pad, b: top + d(WIFI_ROW_H as f32) }, DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
                 } else if net.networks.is_empty() {
@@ -722,7 +772,40 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
             p.widgets.push(Widget { r: btn, act: Act::Uri("ms-settings:network") });
         }
         Kind::Volume => {
-            let row = R { l: pad, t: pad, r: p.w - pad, b: pad + d(40.0) };
+            // where the sound goes: a dropdown above the slider, unfolding into the outputs
+            let e = VOL_DROP.with(|v| v.get().1);
+            let (list_h, slider_t, link_t, _) = volume_layout(e);
+            let outs = crate::sysinfo::outputs();
+            if !outs.is_empty() {
+                let db = R { l: pad, t: d(16.0), r: p.w - pad, b: d(52.0) };
+                let idx = p.widgets.len();
+                cv.rrect(db, d(6.0) as f32, if is_hot(idx) { CARD_HOT } else { CARD }, 1.0);
+                let cur = outs.iter().find(|o| o.default).map(|o| o.name.clone()).unwrap_or_else(|| "No output".to_string());
+                text(dc, p.f_small, &cur, R { l: db.l + d(12.0), t: db.t, r: db.r - d(34.0), b: db.b }, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                cv.chevron_turned((db.r - d(18.0)) as f32, ((db.t + db.b) / 2) as f32, d(14.0) as f32, DIM, 180.0 * e);
+                p.widgets.push(Widget { r: db, act: Act::OutputMenu });
+                let lt = d(56.0);
+                for (i, o) in outs.iter().enumerate() {
+                    let t = lt + d((i as i32 * VOL_ROW) as f32);
+                    let r = R { l: pad, t, r: p.w - pad, b: t + d(VOL_ROW as f32 - 2.0) };
+                    let idx = p.widgets.len();
+                    if o.default {
+                        cv.check((r.l + d(14.0)) as f32, ((r.t + r.b) / 2) as f32, d(14.0) as f32, TEXT);
+                    }
+                    if is_hot(idx) {
+                        cv.rrect(r, d(6.0) as f32, CARD_HOT, 1.0);
+                    }
+                    text(dc, p.f_small, &o.name, R { l: r.l + d(30.0), t: r.t, r: r.r - d(8.0), b: r.b }, if o.default { TEXT } else { DIM }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    // only rows that have unfolded into view can be picked
+                    if e > 0.99 {
+                        p.widgets.push(Widget { r, act: Act::Output(i) });
+                    }
+                }
+                // the rest of the menu slides down over the rows still folded away
+                let cover = lt + d(list_h as f32);
+                cv.fill(R { l: 1, t: cover, r: p.w - 1, b: p.h - d(12.0) }, BG);
+            }
+            let row = R { l: pad, t: d(slider_t as f32), r: p.w - pad, b: d(slider_t as f32 + 40.0) };
             let ic = R { l: row.l, t: row.t, r: row.l + d(40.0), b: row.b };
             let idx = p.widgets.len();
             if is_hot(idx) {
@@ -735,25 +818,6 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
             p.slider = Some(track);
             p.widgets.push(Widget { r: track, act: Act::Slider });
             text(dc, p.f_med, &format!("{shown_pct}"), R { l: row.r - d(40.0), t: row.t, r: row.r, b: row.b }, TEXT, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
-            // where the sound goes: pick another output to switch to it
-            let (list_t, row_h, link_t, _) = volume_layout();
-            let outs = crate::sysinfo::outputs();
-            if !outs.is_empty() {
-                text(dc, p.f_small, "Output", R { l: pad + d(4.0), t: d(list_t as f32 - 24.0), r: p.w - pad, b: d(list_t as f32 - 4.0) }, DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-            }
-            for (i, o) in outs.iter().enumerate() {
-                let t = d((list_t + i as i32 * row_h) as f32);
-                let r = R { l: pad, t, r: p.w - pad, b: t + d(row_h as f32 - 2.0) };
-                let idx = p.widgets.len();
-                if o.default {
-                    cv.rrect(r, d(6.0) as f32, CARD, 1.0);
-                    cv.check((r.l + d(14.0)) as f32, ((r.t + r.b) / 2) as f32, d(14.0) as f32, TEXT);
-                } else if is_hot(idx) {
-                    cv.rrect(r, d(6.0) as f32, CARD_HOT, 1.0);
-                }
-                text(dc, p.f_small, &o.name, R { l: r.l + d(30.0), t: r.t, r: r.r - d(8.0), b: r.b }, if o.default { TEXT } else { DIM }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                p.widgets.push(Widget { r, act: Act::Output(i) });
-            }
             let link = R { l: pad, t: d(link_t as f32), r: p.w - pad, b: d(link_t as f32 + 28.0) };
             let idx = p.widgets.len();
             cv.rrect(link, d(6.0) as f32, if is_hot(idx) { CARD_HOT } else { CARD }, 1.0);
@@ -917,11 +981,10 @@ fn draw_slider(cv: &Canvas, track: R, v: f32, s: f32, emph: f32) {
     if x > l + 0.5 {
         cv.line(l, cy, x, cy, w, ON, 1.0);
     }
-    let ro = 10.0 * s;
+    // a plain round knob, a little bigger while it is held
+    let ro = (8.0 + 1.5 * emph) * s;
     cv.disc(x, cy + 1.0 * s, ro + 1.0 * s, c(0, 0, 0), 0.3); // soft shadow
-    cv.disc(x, cy, ro, c(92, 92, 92), 1.0); // rim
-    cv.disc(x, cy, ro - 1.0 * s, c(48, 48, 48), 1.0);
-    cv.disc(x, cy, (4.5 + 2.0 * emph) * s, ON, 1.0);
+    cv.disc(x, cy, ro, ON, 1.0);
 }
 
 fn slider_value(track: R, x: i32, s: f64) -> f32 {
@@ -1141,7 +1204,13 @@ unsafe extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         if let Some(o) = sysinfo::outputs().get(i).filter(|o| !o.default) {
                             sysinfo::set_default_output(&o.id);
                         }
+                        // picked: the list folds back up
+                        VOL_DROP.with(|v| v.set((false, v.get().1)));
                     }
+                    Act::OutputMenu => VOL_DROP.with(|v| {
+                        let (open, e) = v.get();
+                        v.set((!open, e));
+                    }),
                     Act::Mic => sysinfo::toggle_mic(),
                     Act::Vpn => sysinfo::vpn_toggle(),
                     Act::Uri(u) => {

@@ -322,6 +322,11 @@ impl Canvas {
     }
 
     /// Points right: a menu row that opens a submenu.
+    /// The down chevron turned by `deg` (180: pointing up).
+    pub fn chevron_turned(&self, cx: f32, cy: f32, s: f32, col: Col, deg: f32) {
+        self.icon_rot(EXPAND_MORE, cx, cy, s * 1.3, col, deg);
+    }
+
     pub fn chevron_right(&self, cx: f32, cy: f32, s: f32, col: Col) {
         self.icon(CHEVRON_RIGHT, cx, cy, s, col, 1.0, None);
     }

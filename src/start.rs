@@ -1080,7 +1080,7 @@ unsafe fn paint(p: &mut St, hdc: HDC) {
         if on {
             cv.rrect(r, d(5.0) as f32, CARD, 1.0);
         }
-        let col = if on { TEXT } else { DIM };
+        let col = TEXT;
         let (mx, my) = (((r.l + r.r) / 2) as f32, ((r.t + r.b) / 2) as f32);
         let lw = 1.6 * s;
         match i {

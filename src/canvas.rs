@@ -322,6 +322,11 @@ impl Canvas {
     }
 
     /// Points right: a menu row that opens a submenu.
+    /// The USB symbol.
+    pub fn usb(&self, cx: f32, cy: f32, s: f32, col: Col) {
+        self.icon(USB, cx, cy, s, col, 1.0, None);
+    }
+
     /// The down chevron turned by `deg` (180: pointing up).
     pub fn chevron_turned(&self, cx: f32, cy: f32, s: f32, col: Col, deg: f32) {
         self.icon_rot(EXPAND_MORE, cx, cy, s * 1.3, col, deg);
@@ -386,6 +391,8 @@ const AC_UNIT: &str = "M22 11h-4.17l3.24-3.24-1.41-1.42L15 11h-2V9l4.66-4.66-1.4
 const CHECK: &str = "M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z";
 const EXPAND_MORE: &str = "M16.59 8.59L12 13.17 7.41 8.59 6 10l6 6 6-6z";
 const CHEVRON_RIGHT: &str = "M8.59 16.59L13.17 12 8.59 7.41 10 6l6 6-6 6z";
+/// Material "usb": the USB drives button.
+const USB: &str = "M15 7v4h1v2h-3V5h2l-3-4-3 4h2v8H8v-2.07c.7-.37 1.2-1.08 1.2-1.93 0-1.21-.99-2.2-2.2-2.2-1.21 0-2.2.99-2.2 2.2 0 .85.5 1.56 1.2 1.93V13c0 1.11.89 2 2 2h3v3.05c-.71.37-1.2 1.1-1.2 1.95 0 1.22.99 2.2 2.2 2.2 1.21 0 2.2-.98 2.2-2.2 0-.85-.49-1.58-1.2-1.95V15h3c1.11 0 2-.89 2-2v-2h1V7h-4z";
 /// Material "content_cut": EZ Image's snip button.
 const SCISSORS: &str = "M9.64 7.64c.23-.5.36-1.05.36-1.64 0-2.21-1.79-4-4-4S2 3.79 2 6s1.79 4 4 4c.59 0 1.14-.13 1.64-.36L10 12l-2.36 2.36C7.14 14.13 6.59 14 6 14c-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4c0-.59-.13-1.14-.36-1.64L12 14l7 7h3v-1L9.64 7.64zM6 8c-1.1 0-2-.89-2-2s.9-2 2-2 2 .89 2 2-.9 2-2 2zm0 12c-1.1 0-2-.89-2-2s.9-2 2-2 2 .89 2 2-.9 2-2 2zm6-7.5c-.28 0-.5-.22-.5-.5s.22-.5.5-.5.5.22.5.5-.22.5-.5.5zM19 3l-6 6 2 2 7-7V3z";
 

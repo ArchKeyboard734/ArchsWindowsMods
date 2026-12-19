@@ -27,6 +27,7 @@ mod traymirror;
 mod traysvc;
 mod taskbar;
 mod tray;
+mod usb;
 mod util;
 
 use std::sync::atomic::Ordering;

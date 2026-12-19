@@ -1042,7 +1042,11 @@ unsafe extern "system" fn native_shown(_: windows::Win32::UI::Accessibility::HWI
 /// pulled over the taskbar). The window's resize is cancelled (Esc) and the bar is resized instead.
 unsafe extern "system" fn sizing_started(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
-    if id_object != 0 || hwnd.0.is_null() || locked() || crate::util::awm_off() || GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 {
+    if id_object != 0 || hwnd.0.is_null() || locked() || crate::util::awm_off() {
+        return;
+    }
+    if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 {
+        log(&format!("sizing: '{}' started without the left button down", window_title(hwnd)));
         return;
     }
     let mut pt = POINT::default();
@@ -1061,13 +1065,18 @@ unsafe extern "system" fn sizing_started(_: windows::Win32::UI::Accessibility::H
             (along && (0..=reach).contains(&d)).then_some((bar.hwnd, bar.cfg.edge))
         })
     });
-    let Some((bh, edge)) = target else { return };
+    let Some((bh, edge)) = target else {
+        log(&format!("sizing: '{}' at {},{} is not next to a bar's inner edge", window_title(hwnd), pt.x, pt.y));
+        return;
+    };
     // only a resize from the window's side that faces the bar (moving it is left alone)
     let lp = (((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)) as isize;
     let mut res = 0usize;
     if SendMessageTimeoutW(hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(lp), SMTO_ABORTIFHUNG, 50, Some(&mut res)).0 == 0 {
+        log(&format!("sizing: '{}' did not answer the hit test", window_title(hwnd)));
         return;
     }
+    log(&format!("sizing: '{}' at {},{} next to the bar, hit {}", window_title(hwnd), pt.x, pt.y, res));
     let sides: [u32; 3] = match edge {
         Edge::Left => [HTLEFT, HTTOPLEFT, HTBOTTOMLEFT],
         Edge::Right => [HTRIGHT, HTTOPRIGHT, HTBOTTOMRIGHT],
@@ -1084,6 +1093,66 @@ unsafe extern "system" fn sizing_started(_: windows::Win32::UI::Accessibility::H
         bar.press = Some(Press { hit: Hit::Grip, sx: 0, sy: 0 });
     });
     SetTimer(Some(bh), TIMER_GRIP, 15, None);
+}
+
+/// The bar's width changed (it was `before`): app windows that sat against its inner edge, or
+/// reached in under it, move that edge along with it, so a window that filled the space next to
+/// the bar still does. (Windows does this itself only for maximised windows.)
+unsafe fn follow_edge(hwnd: HWND, before: R) {
+    use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    let Some((after, edge, scale)) = with_bar_only(hwnd, |b| (b.rect, b.cfg.edge, b.scale)) else { return };
+    let inner = |r: R| match edge {
+        Edge::Left => r.r,
+        Edge::Right => r.l,
+        Edge::Top => r.b,
+        Edge::Bottom => r.t,
+    };
+    let (old, new) = (inner(before), inner(after));
+    if old == new {
+        return;
+    }
+    let slack = (3.0 * scale).round() as i32;
+    let wins: Vec<isize> = SH.with(|s| s.try_borrow().ok().and_then(|b| b.as_ref().map(|sh| sh.entries.iter().filter(|e| e.gone.is_none()).map(|e| e.hwnd).collect()))).unwrap_or_default();
+    for h in wins {
+        let w = HWND(h as *mut c_void);
+        if !IsWindowVisible(w).as_bool() || IsIconic(w).as_bool() || IsZoomed(w).as_bool() {
+            continue;
+        }
+        let (mut wr, mut fr) = (RECT::default(), RECT::default());
+        if GetWindowRect(w, &mut wr).is_err() || DwmGetWindowAttribute(w, DWMWA_EXTENDED_FRAME_BOUNDS, &mut fr as *mut _ as *mut c_void, size_of::<RECT>() as u32).is_err() {
+            continue;
+        }
+        // beside this bar along its length, with the edge facing it at (or in under) the bar
+        let (along, near, far) = match edge {
+            Edge::Left => (fr.top < after.b && fr.bottom > after.t, fr.left, fr.right),
+            Edge::Right => (fr.top < after.b && fr.bottom > after.t, fr.right, fr.left),
+            Edge::Top => (fr.left < after.r && fr.right > after.l, fr.top, fr.bottom),
+            Edge::Bottom => (fr.left < after.r && fr.right > after.l, fr.bottom, fr.top),
+        };
+        let inward = matches!(edge, Edge::Left | Edge::Top);
+        let against = (near - old).abs() <= slack;
+        // the bar's screen-side edge: a window edge between it and the inner edge is under the bar
+        let outer = match edge {
+            Edge::Left => before.l,
+            Edge::Right => before.r,
+            Edge::Top => before.t,
+            Edge::Bottom => before.b,
+        };
+        let under = if inward { near < old && near >= outer - slack } else { near > old && near <= outer + slack };
+        let beyond = if inward { far > new + slack * 10 } else { far < new - slack * 10 };
+        if !along || !(against || under) || !beyond {
+            continue;
+        }
+        let d = new - near;
+        let (mut l, mut t, mut r, mut b) = (wr.left, wr.top, wr.right, wr.bottom);
+        match edge {
+            Edge::Left => l += d,
+            Edge::Right => r += d,
+            Edge::Top => t += d,
+            Edge::Bottom => b += d,
+        }
+        let _ = SetWindowPos(w, None, l, t, r - l, b - t, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    }
 }
 
 /// Make the native taskbars match the settings (hidden only while custom bars are showing).
@@ -2898,8 +2967,12 @@ unsafe fn perform(act: Act, hwnd: HWND) {
         }
         Act::MediaCmd(c) => crate::media::send(if c == 0 { crate::media::Cmd::Toggle } else { crate::media::Cmd::Next }),
         Act::Commit => {
+            let before = with_bar_only(hwnd, |b| b.rect);
             dock(hwnd, true);
             persist();
+            if let Some(before) = before {
+                follow_edge(hwnd, before);
+            }
         }
         Act::Start(anchor, edge, scale) => {
             if !crate::start::ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -3914,7 +3987,13 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             })
             .unwrap_or(Mv::None);
             match mv {
-                Mv::Preview => dock(hwnd, false),
+                Mv::Preview => {
+                    let before = with_bar_only(hwnd, |b| b.rect);
+                    dock(hwnd, false);
+                    if let Some(before) = before {
+                        follow_edge(hwnd, before);
+                    }
+                }
                 Mv::QsMove(d, t) => {
                     QS_ORDER.with(|o| {
                         let mut o = o.borrow_mut();

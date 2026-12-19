@@ -255,8 +255,17 @@ fn show_card(text: &str, win: Option<isize>, media: bool, anchor: R, edge: Edge,
                 SetWindowLongPtrW(c.hwnd, GWL_EXSTYLE, if media { ex & !t } else { ex | t });
             }
             c.hide_at = None;
-            let (x, y) = beside(anchor, edge, w, h, (6.0 * s) as i32);
             let bar = popfx::bar_rect_at(anchor).unwrap_or(anchor);
+            // out from the bar's inner edge, not from the item: on a wide bar the item can sit
+            // well inside it (a second column), and the card would land on top of the bar
+            let mut a = anchor;
+            match edge {
+                Edge::Left => a.r = a.r.max(bar.r),
+                Edge::Right => a.l = a.l.min(bar.l),
+                Edge::Top => a.b = a.b.max(bar.b),
+                Edge::Bottom => a.t = a.t.min(bar.t),
+            }
+            let (x, y) = beside(a, edge, w, h, (6.0 * s) as i32);
             c.edge = edge;
             c.line = popfx::inner_line(edge, bar);
             c.tgt = (x as f64, y as f64, w as f64, h as f64);

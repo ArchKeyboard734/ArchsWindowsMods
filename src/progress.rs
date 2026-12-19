@@ -16,6 +16,18 @@ use crate::util::*;
 
 const SET_VALUE: u32 = WM_USER + 64;
 const SET_STATE: u32 = WM_USER + 65;
+/// ITaskbarList3::SetOverlayIcon: wp the window, lp the icon (0 clears it). Discord's red unread
+/// badge, Teams' status dot...
+const SET_OVERLAY: u32 = WM_USER + 79;
+const OVERLAY_IN_MS: f64 = 260.0;
+const OVERLAY_OUT_MS: f64 = 180.0;
+
+/// A window's overlay badge: AWM's own copy of the icon, when it appeared, when it was cleared.
+struct Ov {
+    icon: isize,
+    t: f64,
+    gone: Option<f64>,
+}
 pub const TBPF_INDETERMINATE: u32 = 0x1;
 pub const TBPF_NORMAL: u32 = 0x2;
 pub const TBPF_ERROR: u32 = 0x4;
@@ -44,6 +56,7 @@ thread_local! {
     static HWND_: Cell<isize> = const { Cell::new(0) };
     static ORIG: Cell<isize> = const { Cell::new(0) }; // Explorer's own task band
     static PROG: RefCell<HashMap<isize, P>> = RefCell::new(HashMap::new());
+    static OVER: RefCell<HashMap<isize, Ov>> = RefCell::new(HashMap::new());
     static LOGGED: RefCell<HashMap<(u32, isize), u32>> = RefCell::new(HashMap::new());
 }
 
@@ -194,6 +207,9 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             });
             crate::taskbar::kick();
         }
+        if msg == SET_OVERLAY {
+            set_overlay(wp.0 as isize, lp.0 as isize);
+        }
         // everything goes on to Explorer's own task band too
         let orig = ORIG.with(|o| o.get());
         if orig != 0 && orig != hwnd.0 as isize {
@@ -209,4 +225,69 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
 /// Whether AWM is receiving apps' progress right now.
 pub fn running() -> bool {
     HWND_.with(|h| h.get()) != 0
+}
+
+/// An app set (icon != 0) or cleared its taskbar button's overlay badge.
+unsafe fn set_overlay(win: isize, icon: isize) {
+    let now = now_ms();
+    // the app may free its icon as soon as the call returns: keep a copy of it
+    let copy = if icon != 0 { CopyIcon(HICON(icon as *mut _)).map(|h| h.0 as isize).unwrap_or(0) } else { 0 };
+    OVER.with(|o| {
+        let mut o = o.borrow_mut();
+        if copy != 0 {
+            match o.get_mut(&win) {
+                // a new badge on one already showing (an unread count going up): swapped in place
+                Some(x) if x.gone.is_none() => {
+                    let _ = DestroyIcon(HICON(x.icon as *mut _));
+                    x.icon = copy;
+                }
+                _ => {
+                    if let Some(old) = o.insert(win, Ov { icon: copy, t: now, gone: None }) {
+                        let _ = DestroyIcon(HICON(old.icon as *mut _));
+                    }
+                }
+            }
+        } else if let Some(x) = o.get_mut(&win) {
+            if x.gone.is_none() {
+                x.gone = Some(now);
+            }
+        }
+    });
+    crate::taskbar::kick();
+}
+
+/// `win`'s overlay badge right now: the icon and its scale (it pops in with a little overshoot,
+/// and shrinks away when cleared).
+pub fn overlay(win: isize, now: f64) -> Option<(isize, f32)> {
+    OVER.with(|o| {
+        let o = o.borrow();
+        let x = o.get(&win)?;
+        let p = ((now - x.t) / OVERLAY_IN_MS).clamp(0.0, 1.0);
+        // ease out with a slight overshoot (back-out)
+        let k = 1.70158;
+        let q = p - 1.0;
+        let grow = 1.0 + (k + 1.0) * q * q * q + k * q * q;
+        let shrink = x.gone.map(|g| 1.0 - ((now - g) / OVERLAY_OUT_MS).clamp(0.0, 1.0)).unwrap_or(1.0);
+        let shrink = shrink * shrink * (3.0 - 2.0 * shrink);
+        let sc = (grow * shrink) as f32;
+        (sc > 0.01).then_some((x.icon, sc))
+    })
+}
+
+/// Some badge is still popping in or shrinking away (the bar keeps animating); drops cleared
+/// ones and those of closed windows.
+pub fn overlay_busy(now: f64) -> bool {
+    OVER.with(|o| {
+        let mut o = o.borrow_mut();
+        o.retain(|h, x| {
+            let keep = unsafe { IsWindow(Some(HWND(*h as *mut _))).as_bool() } && x.gone.map(|g| now - g < OVERLAY_OUT_MS + 50.0).unwrap_or(true);
+            if !keep {
+                unsafe {
+                    let _ = DestroyIcon(HICON(x.icon as *mut _));
+                }
+            }
+            keep
+        });
+        o.values().any(|x| now - x.t < OVERLAY_IN_MS + 50.0 || x.gone.is_some())
+    })
 }

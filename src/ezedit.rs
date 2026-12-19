@@ -699,6 +699,7 @@ unsafe fn press(e: &mut Ed, b: Btn) {
             let o = output(e);
             let bytes = o.bytes();
             if ezimage::save_to_pictures(&bytes, o.w as u32, o.h as u32).is_some() {
+                ezimage::copy_pixels(&bytes, o.w as u32, o.h as u32); // saved and ready to paste
                 ezimage::add_pixels(bytes, o.w as u32, o.h as u32);
                 e.done = Some((b, now_ms()));
                 e.unsaved = false;
@@ -710,6 +711,7 @@ unsafe fn press(e: &mut Ed, b: Btn) {
             }
             let o = output(e);
             if ezimage::overwrite(e.id, &o.bytes(), o.w as u32, o.h as u32) {
+                ezimage::copy_pixels(&o.bytes(), o.w as u32, o.h as u32); // saved and ready to paste
                 crate::ezgallery::forget_thumb(e.id);
                 e.done = Some((b, now_ms()));
                 // the editor now holds what was saved (undo still brings the rest back)

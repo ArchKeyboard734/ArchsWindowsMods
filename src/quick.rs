@@ -241,9 +241,9 @@ fn volume_layout(e: f32) -> (i32, i32, i32, i32) {
     if n == 0 {
         return (0, 16, 62, 104);
     }
-    // the dropdown button (16..52), the list under it, then the slider and the link
+    // the dropdown (12..40), the list under it, then the slider and the link
     let list = ((n * VOL_ROW + 4) as f32 * e).round() as i32;
-    let slider = 60 + list;
+    let slider = 46 + list;
     let link = slider + 52;
     (list, slider, link, link + 28 + 14)
 }
@@ -821,17 +821,20 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
             let (list_h, slider_t, link_t, _) = volume_layout(e);
             let outs = crate::sysinfo::outputs();
             if !outs.is_empty() {
-                let db = R { l: pad, t: d(16.0), r: p.w - pad, b: d(52.0) };
-                let idx = p.widgets.len();
-                cv.rrect(db, d(6.0) as f32, if is_hot(idx) { CARD_HOT } else { CARD }, 1.0);
+                // a slim dropdown with no background of its own (the hover highlight shows it)
+                let db = R { l: pad, t: d(12.0), r: p.w - pad, b: d(40.0) };
                 let cur = outs.iter().find(|o| o.default).map(|o| o.name.clone()).unwrap_or_else(|| "No output".to_string());
                 text(dc, p.f_small, &cur, R { l: db.l + d(12.0), t: db.t, r: db.r - d(34.0), b: db.b }, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-                cv.chevron_turned((db.r - d(18.0)) as f32, ((db.t + db.b) / 2) as f32, d(14.0) as f32, DIM, 180.0 * e);
+                cv.chevron_turned((db.r - d(18.0)) as f32, ((db.t + db.b) / 2) as f32, d(14.0) as f32, TEXT, 180.0 * e);
                 p.widgets.push(Widget { r: db, act: Act::OutputMenu });
-                let lt = d(56.0);
+                let lt = d(42.0);
+                let cover = lt + d(list_h as f32);
                 for (i, o) in outs.iter().enumerate() {
                     let t = lt + d((i as i32 * VOL_ROW) as f32);
                     let r = R { l: pad, t, r: p.w - pad, b: t + d(VOL_ROW as f32 - 2.0) };
+                    if r.t >= cover {
+                        break; // still folded away
+                    }
                     let idx = p.widgets.len();
                     if o.default {
                         cv.check((r.l + d(14.0)) as f32, ((r.t + r.b) / 2) as f32, d(14.0) as f32, TEXT);
@@ -839,14 +842,13 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
                     if is_hot(idx) {
                         cv.rrect(r, d(6.0) as f32, CARD_HOT, 1.0);
                     }
-                    text(dc, p.f_small, &o.name, R { l: r.l + d(30.0), t: r.t, r: r.r - d(8.0), b: r.b }, if o.default { TEXT } else { DIM }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                    text(dc, p.f_small, &o.name, R { l: r.l + d(30.0), t: r.t, r: r.r - d(8.0), b: r.b }, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
                     // only rows that have unfolded into view can be picked
                     if e > 0.99 {
                         p.widgets.push(Widget { r, act: Act::Output(i) });
                     }
                 }
-                // the rest of the menu slides down over the rows still folded away
-                let cover = lt + d(list_h as f32);
+                // the rest of the menu slides down over the rows still folding away
                 cv.fill(R { l: 1, t: cover, r: p.w - 1, b: p.h - d(12.0) }, BG);
             }
             let row = R { l: pad, t: d(slider_t as f32), r: p.w - pad, b: d(slider_t as f32 + 40.0) };

@@ -9,15 +9,11 @@ The working list, so it survives interruptions. Done items move to the bottom.
       attempt ("sizing:" lines in the log) to find out why.
 - [ ] Windows against a bar follow its inner edge when the bar's width changes (written,
       needs checking)
-- [ ] Tray icon menu: use AWM's own styled menu (not the Windows one) and keep it in step
-      with Settings (Start with Windows, taskbars per screen, ...)
-- [ ] GitHub language bar shows AutoHotkey and C#: mark helper files so it shows Rust only
-- [ ] Taskbar volume menu: choose the audio output device
-- [ ] Taskbar network menu: Wi-Fi on/off (also while on Ethernet) and a list of nearby
-      networks to connect to
-- [ ] USB drives: show when one is plugged in, and eject it from the taskbar
-- [ ] "Run AWM as administrator" option (off by default), so admin windows like Task
-      Manager can be flicked, minimised and restored from the taskbar
+- [ ] Check with a real USB drive: the bar button shows up, Eject works, the message when a
+      program still uses the drive
+- [ ] Check "Run as administrator": the UAC prompt, the hand-over, start at sign-in through
+      the task, and Task Manager can be minimised and restored
+- [ ] Push the local commits to GitHub (needs a GitHub sign-in on this PC)
 
 ## Ideas
 
@@ -27,6 +23,13 @@ The working list, so it survives interruptions. Done items move to the bottom.
 
 ## Done
 
+- [x] "Run as administrator" in Settings (General): relaunches through UAC; starts at sign-in
+      through an elevated scheduled task in place of the Run entry
+- [x] USB drives: a bar button while one is plugged in; eject (like Safely Remove) and open
+- [x] Network menu: Wi-Fi switch on its own row, nearby networks, click to join or leave
+- [x] Volume menu: output device dropdown above the slider; plain round slider knob
+- [x] Tray icon menu: AWM's own styled menu, in step with Settings
+- [x] GitHub language bar: helper files marked as vendored (Rust only once pushed)
 - [x] Settings: two columns; "Where the taskbars are" per screen (brings hidden bars back)
 - [x] Settings window can be dragged again
 - [x] Store-app icons: unplated logos, normal size while loading, icons for their windows

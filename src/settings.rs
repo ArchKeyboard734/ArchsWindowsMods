@@ -44,6 +44,7 @@ enum Key {
     Off,
     Hibernate,
     Autostart,
+    Admin,
     NativeHidden,
 }
 
@@ -74,6 +75,7 @@ const EZ_OPTS: &[Row] = &[
 ];
 const GENERAL: &[Row] = &[
     Row { key: Key::Autostart, title: "Start with Windows", desc: "Open AWM when you sign in", needs_taskbar: false },
+    Row { key: Key::Admin, title: "Run as administrator", desc: "So AWM can handle admin windows like Task Manager", needs_taskbar: false },
 ];
 
 fn sections() -> [(&'static str, &'static [Row]); 5] {
@@ -115,6 +117,7 @@ fn get(k: Key) -> bool {
         Key::Previews => crate::hovercard::PREVIEWS.load(Ordering::Relaxed),
         Key::Progress => crate::progress::running(),
         Key::Autostart => crate::startup::wanted(),
+        Key::Admin => crate::admin::WANTED.load(Ordering::Relaxed),
         Key::Off => !crate::util::awm_off(),
         Key::Hibernate => crate::start::HIBERNATE.load(Ordering::Relaxed),
         Key::NativeHidden => crate::taskbar::menu_state().native_hidden,
@@ -162,6 +165,7 @@ fn toggle(k: Key) {
             }
             config::ini_set("progress", b(on));
         }
+        Key::Admin => crate::admin::set_wanted(on),
         Key::Autostart => {
             crate::startup::set_wanted(on);
             config::ini_set("autostart", b(on));

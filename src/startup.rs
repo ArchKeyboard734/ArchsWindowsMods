@@ -60,7 +60,8 @@ pub fn set_wanted(on: bool) {
 
 /// While AWM is switched off it doesn't start with Windows; switched back on, it does again.
 pub fn sync(off: bool) {
-    let on = wanted() && !off;
+    // with "Run as administrator", an elevated scheduled task starts AWM in place of the Run entry
+    let on = wanted() && !off && !crate::admin::sync_startup(wanted() && !off);
     if on || is_enabled() {
         set(on);
     }

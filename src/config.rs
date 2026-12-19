@@ -66,6 +66,8 @@ pub struct Cfg {
     pub ez_paused: bool,
     /// Start offers Hibernate (click twice); off out of the box.
     pub start_hibernate: bool,
+    /// "Run as administrator"; off out of the box.
+    pub admin: bool,
     /// AWM switched off as a whole (everything back to normal Windows; the tray icon stays)
     pub off: bool,
     /// Start with Windows (kept in the ini too, so it can be put back after a move).
@@ -110,6 +112,7 @@ impl Default for Cfg {
             ez_expire_min: 0,
             ez_paused: false,
             start_hibernate: false,
+            admin: false,
             off: false,
             autostart: None,
             log: String::new(),
@@ -162,6 +165,7 @@ impl Cfg {
             "ez_files" => self.ez_files = b,
             "ez_paused" => self.ez_paused = b,
             "start_hibernate" => self.start_hibernate = b,
+            "admin" => self.admin = b,
             "off" => self.off = b,
             "ez_max" => f.map(|x| self.ez_max = (x as u32).clamp(1, 1000)).unwrap_or(()),
             "ez_expire_min" => f.map(|x| self.ez_expire_min = x.max(0.0) as u32).unwrap_or(()),

@@ -1,7 +1,8 @@
 # AWM — Arch's Windows Mods
 
 One small Rust program for Windows 10/11: no installer, no runtime. It lives in the tray as a
-red star, and every part can be turned on or off in its Settings (right-click the star).
+red star, and every part can be turned on or off in its Settings (right-click the star). It starts
+with Windows (unless that is switched off in Settings, or AWM itself is switched off).
 To put Windows back to normal in one go, right-click the star and pick **Turn AWM off** (or
 switch off "AWM on" in Settings). The star turns grey and stays in the tray to turn it back on;
 AWM remembers it was off across restarts, and every module's own setting is kept.

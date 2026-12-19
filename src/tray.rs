@@ -46,38 +46,66 @@ fn point_in_poly(poly: &[(f64, f64)], x: f64, y: f64) -> bool {
     inside
 }
 
-/// Antialiased 5-point star as straight-alpha BGRA, size x size, top-down.
+/// The AWM logo as straight-alpha BGRA, size x size, top-down: an outlined five-point star with
+/// an A in its top point and an M in the middle. Below 28 px the letters can't be read, so
+/// small sizes are the outlined star alone, a little bolder.
 pub fn star_pixels(size: i32, rgb: (u8, u8, u8)) -> Vec<u8> {
     let s = size as f64;
-    let (cx, cy) = (s / 2.0, s / 2.0 + s * 0.03);
-    let (outer, inner) = (s * 0.48, s * 0.48 * 0.382);
+    let r_out = s * 0.49;
+    let (cx, cy) = (s / 2.0, s / 2.0 + r_out * 0.06);
+    let r_in = r_out * 0.40;
+    let small = size < 28;
+    let t = if small { (r_out * 0.2).max(1.6) } else { r_out * 0.13 }; // outline width
+    let lw = (r_out * 0.10).max(1.15); // letter stroke width
     let poly: Vec<(f64, f64)> = (0..10)
         .map(|k| {
             let a = -std::f64::consts::FRAC_PI_2 + k as f64 * std::f64::consts::PI / 5.0;
-            let r = if k % 2 == 0 { outer } else { inner };
+            let r = if k % 2 == 0 { r_out } else { r_in };
             (cx + r * a.cos(), cy + r * a.sin())
         })
         .collect();
+    // the letters' strokes, in r_out units from the centre: A, then M
+    const LETTERS: [[f64; 4]; 7] = [
+        [0.0, -0.70, -0.15, -0.27],
+        [0.0, -0.70, 0.15, -0.27],
+        [-0.085, -0.42, 0.085, -0.42],
+        [-0.21, 0.25, -0.21, -0.17],
+        [-0.21, -0.17, 0.0, 0.11],
+        [0.0, 0.11, 0.21, -0.17],
+        [0.21, -0.17, 0.21, 0.25],
+    ];
+    let seg = |px: f64, py: f64, a: (f64, f64), b: (f64, f64)| {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let k = (((px - a.0) * dx + (py - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+        ((a.0 + k * dx - px).powi(2) + (a.1 + k * dy - py).powi(2)).sqrt()
+    };
+    let ink = |x: f64, y: f64| -> bool {
+        if !point_in_poly(&poly, x, y) {
+            return false;
+        }
+        let edge = (0..10).map(|i| seg(x, y, poly[(i + 9) % 10], poly[i])).fold(f64::MAX, f64::min);
+        if edge < t {
+            return true;
+        }
+        !small && LETTERS.iter().any(|g| seg(x, y, (cx + g[0] * r_out, cy + g[1] * r_out), (cx + g[2] * r_out, cy + g[3] * r_out)) < lw / 2.0)
+    };
     let mut px = vec![0u8; (size * size * 4) as usize];
-    const SS: i32 = 4;
+    const SS: i32 = 5;
     for y in 0..size {
         for x in 0..size {
             let mut hit = 0;
             for sy in 0..SS {
                 for sx in 0..SS {
-                    let fx = x as f64 + (sx as f64 + 0.5) / SS as f64;
-                    let fy = y as f64 + (sy as f64 + 0.5) / SS as f64;
-                    if point_in_poly(&poly, fx, fy) {
+                    if ink(x as f64 + (sx as f64 + 0.5) / SS as f64, y as f64 + (sy as f64 + 0.5) / SS as f64) {
                         hit += 1;
                     }
                 }
             }
-            let a = (hit * 255 / (SS * SS)) as u8;
             let i = ((y * size + x) * 4) as usize;
             px[i] = rgb.2;
             px[i + 1] = rgb.1;
             px[i + 2] = rgb.0;
-            px[i + 3] = a;
+            px[i + 3] = (hit * 255 / (SS * SS)) as u8;
         }
     }
     px
@@ -147,6 +175,7 @@ pub fn set_off(off: bool) {
     if !off && crate::traysvc::wanted() {
         unsafe { crate::traysvc::start() };
     }
+    crate::startup::sync(off);
     taskbar::set_off(off);
     unsafe {
         let hwnd = HWND(TRAY.load(Ordering::Relaxed) as *mut c_void);

@@ -66,7 +66,7 @@ const TASKBAR_OPTS: &[Row] = &[
     Row { key: Key::Progress, title: "Progress bars", desc: "Downloads show their progress on the app's underline", needs_taskbar: true },
     Row { key: Key::NativeHidden, title: "Hide the Windows taskbars", desc: "Keep them out of the way while AWM's are on", needs_taskbar: true },
 ];
-const START_OPTS: &[Row] = &[Row { key: Key::Hibernate, title: "Hibernate button", desc: "Next to Sleep in Start (click twice to hibernate)", needs_taskbar: false }];
+const START_OPTS: &[Row] = &[Row { key: Key::Hibernate, title: "Hibernate button", desc: "Next to Sleep in Start (click twice). Turns hibernation on in Windows if needed", needs_taskbar: false }];
 const EZ_OPTS: &[Row] = &[
     Row { key: Key::EzFiles, title: "Keep copied image files", desc: "Copying a .png or .jpg in Explorer adds it too", needs_taskbar: false },
     Row { key: Key::EzExpire, title: "Delete after 60 minutes", desc: "Counted from each image's last edit; pinned ones stay", needs_taskbar: false },
@@ -91,7 +91,7 @@ fn get(k: Key) -> bool {
         Key::EzPause => crate::ezimage::PAUSED.load(Ordering::Relaxed),
         Key::Previews => crate::hovercard::PREVIEWS.load(Ordering::Relaxed),
         Key::Progress => crate::progress::running(),
-        Key::Autostart => crate::startup::is_enabled(),
+        Key::Autostart => crate::startup::wanted(),
         Key::Off => !crate::util::awm_off(),
         Key::Hibernate => crate::start::HIBERNATE.load(Ordering::Relaxed),
         Key::NativeHidden => crate::taskbar::menu_state().native_hidden,
@@ -140,12 +140,15 @@ fn toggle(k: Key) {
             config::ini_set("progress", b(on));
         }
         Key::Autostart => {
-            crate::startup::set(on);
+            crate::startup::set_wanted(on);
             config::ini_set("autostart", b(on));
         }
         Key::Off => crate::tray::set_off(!on),
         Key::Hibernate => {
             crate::start::HIBERNATE.store(on, Ordering::Relaxed);
+            if on {
+                crate::start::enable_hibernation();
+            }
             config::ini_set("start_hibernate", b(on));
         }
     }

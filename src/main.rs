@@ -105,7 +105,7 @@ fn main() {
         start::ENABLED.store(cfg.start_menu, Ordering::Relaxed);
         start::HIBERNATE.store(cfg.start_hibernate, Ordering::Relaxed);
         hovercard::PREVIEWS.store(cfg.previews, Ordering::Relaxed);
-        startup::ensure(cfg.autostart);
+        startup::ensure(cfg.autostart.unwrap_or(true), cfg.off);
         startup::ensure_shortcut();
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         flick::ENABLED.store(cfg.flick_enabled, Ordering::Relaxed);

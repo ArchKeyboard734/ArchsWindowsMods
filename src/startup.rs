@@ -38,11 +38,31 @@ pub fn set(on: bool) {
     }
 }
 
-/// Point "Start with Windows" at this exe if it is on (or if the ini says it should be, e.g. after
-/// AWM moved out of a sandbox whose registry was private).
-pub fn ensure(wanted: Option<bool>) {
-    if is_enabled() || wanted == Some(true) {
-        set(true);
+/// "Start with Windows" as chosen in Settings: on out of the box.
+static WANTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn wanted() -> bool {
+    WANTED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// At launch: follow the setting (on unless switched off in Settings), pointing the entry at
+/// this exe in case AWM moved.
+pub fn ensure(wanted: bool, off: bool) {
+    WANTED.store(wanted, std::sync::atomic::Ordering::Relaxed);
+    sync(off);
+}
+
+/// Switched in Settings.
+pub fn set_wanted(on: bool) {
+    WANTED.store(on, std::sync::atomic::Ordering::Relaxed);
+    sync(crate::util::awm_off());
+}
+
+/// While AWM is switched off it doesn't start with Windows; switched back on, it does again.
+pub fn sync(off: bool) {
+    let on = wanted() && !off;
+    if on || is_enabled() {
+        set(on);
     }
 }
 

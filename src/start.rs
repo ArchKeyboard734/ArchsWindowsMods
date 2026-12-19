@@ -608,15 +608,19 @@ pub static ENABLED: AtomicBool = AtomicBool::new(true);
 /// The Hibernate button next to Sleep (Settings; off out of the box).
 pub static HIBERNATE: AtomicBool = AtomicBool::new(false);
 
+thread_local! {
+    /// (when asked, Windows can hibernate)
+    static HIB_OK: std::cell::Cell<(f64, bool)> = const { std::cell::Cell::new((-1e9, false)) };
+}
+
 /// Hibernate is offered: switched on in Settings, and Windows can hibernate (it can be
 /// turned off with powercfg). Asked of Windows at most every few seconds.
 fn hibernate_shown() -> bool {
     if !HIBERNATE.load(Ordering::Relaxed) {
         return false;
     }
-    thread_local! { static OK: std::cell::Cell<(f64, bool)> = const { std::cell::Cell::new((-1e9, false)) }; }
     let now = now_ms();
-    OK.with(|c| {
+    HIB_OK.with(|c| {
         let (t, ok) = c.get();
         if now - t < 5000.0 {
             return ok;
@@ -625,6 +629,19 @@ fn hibernate_shown() -> bool {
         c.set((now, ok));
         ok
     })
+}
+
+/// Hibernation is turned off in Windows (powercfg /hibernate off, or never set up): ask
+/// Windows to turn it on. That needs admin, so Windows asks the user first.
+pub fn enable_hibernation() {
+    unsafe {
+        if windows::Win32::System::Power::IsPwrHibernateAllowed() != 0 {
+            return;
+        }
+        crate::util::log("start: asking Windows to turn hibernation on");
+        ShellExecuteW(None, w!("runas"), w!("powercfg.exe"), w!("/hibernate on"), PCWSTR::null(), SW_HIDE);
+    }
+    HIB_OK.with(|c| c.set((-1e9, false))); // look again soon
 }
 
 /// Open Windows' own Start menu (a Windows-key tap our hook lets through).

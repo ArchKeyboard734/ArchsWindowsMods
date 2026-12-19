@@ -1,61 +1,109 @@
-# AWM — Arch's Windows Mods
+<div align="center">
 
-One small Rust program for Windows 10/11: no installer, no runtime. It lives in the tray as a
-red star, and every part can be turned on or off in its Settings (right-click the star). It starts
-with Windows (unless that is switched off in Settings, or AWM itself is switched off).
-To put Windows back to normal in one go, right-click the star and pick **Turn AWM off** (or
-switch off "AWM on" in Settings). The star turns grey and stays in the tray to turn it back on;
-AWM remembers it was off across restarts, and every module's own setting is kept.
+<img src="res/awm.svg" alt="AWM logo" width="160">
 
-Download `awm.exe` from [Releases](../../releases) and run it.
+# AWM
 
-## Modules
+**Arch's Windows Mods**: a better taskbar, Start, window flicking and snipping for Windows 10 and 11.<br>
+One small program. No installer, no runtime, nothing to set up.
 
-**Taskbar** — one per monitor, in place of the Windows ones (hidden while AWM runs).
-- Any edge of any monitor. Drag the inner edge to resize (more rows of icons appear as it grows),
-  drag an empty spot to move it, right-click an empty spot for its menu and "Customise taskbar".
-- Pinned apps, open apps (white box for the active one, a line under the others), live window
-  previews on hover, download progress on the app's underline, attention flashes.
-- Tray icons mirrored from the real notification area (on Windows 11, where Explorer's tray is
-  XAML, AWM hosts the notification area itself and passes everything on to Explorer). Icons
-  Windows hides behind the arrow go in the bar's overflow popup.
-- Quick settings: media controls, EZ Image, network and volume, in any order (drag them).
-  Pull the network or volume icon away from the bar for the quick-settings panel.
-- A big clock that fits the bar.
+[![Latest release](https://img.shields.io/github/v/release/ArchKeyboard734/ArchsWindowsMods?label=release&color=e31300)](../../releases/latest)
+[![Windows 10 | 11](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d4)](#get-started)
+[![Built with Rust](https://img.shields.io/badge/built%20with-Rust-b7410e)](#build-it-yourself)
 
-**Flick windows** — grab a window by its title bar, flick, let go:
+### [⬇ Download awm.exe](../../releases/latest/download/awm.exe)
+
+</div>
+
+---
+
+## What's in it
+
+| | |
+|---|---|
+| **🧭 Taskbar** | A bar on any edge of every monitor, in place of the Windows one. Pinned and open apps, live previews, download progress, attention flashes, tray icons, media, network, volume and a big clock. |
+| **🚀 Start** | The Windows key opens AWM's own Start: search, pinned apps, Store apps, and your Steam and Epic games. |
+| **🪟 Flick windows** | Grab a window by its title bar and flick it to another monitor (it goes fullscreen there), up for fullscreen, down to minimise. |
+| **✂️ EZ Image** | Snip a window or an area, keep everything you copy in a gallery, and edit with crop, pen, shapes, pixelate and rotate. |
+
+Everything moves smoothly: popups, menus and buttons slide and fade in and out, nothing just pops.
+
+## Get started
+
+1. [Download `awm.exe`](../../releases/latest/download/awm.exe) and run it. Keep it anywhere you like.
+2. AWM appears in the tray as its star. **Right-click the star** for Settings, where every part can
+   be switched on or off.
+3. That's it. AWM starts with Windows from then on (you can switch that off in Settings).
+
+**Back to normal in one click:** right-click the star and pick **Turn AWM off**. The Windows
+taskbar comes back, and the star turns grey and stays in the tray so you can turn AWM on again.
+AWM remembers each part's setting, and it doesn't start with Windows while it is off.
+
+## The modules
+
+<details open>
+<summary><b>Taskbar</b></summary>
+
+- Put it on any edge of any monitor. Drag its inner edge to resize it (more rows of icons appear
+  as it grows), drag an empty spot to move it, and right-click an empty spot for its menu and
+  **Customise taskbar**.
+- Pinned apps and open apps: a white box for the active one, a line under the others. Live window
+  previews on hover, download progress on the app's underline, and flashes when an app wants
+  your attention (with its badge, like Discord's unread count).
+- Tray icons, including the ones Windows hides behind its arrow (in the bar's overflow popup).
+  On Windows 11 AWM hosts the notification area itself and passes everything on to Windows.
+- Quick settings: media controls, EZ Image, network and volume, in any order (drag them). Pull
+  the network or volume icon away from the bar for the quick-settings panel.
+- A big clock that fits the bar, whatever its size or orientation.
+</details>
+
+<details open>
+<summary><b>Start</b></summary>
+
+- The Windows key and the Start button open AWM's Start: search, pinned apps, Store apps, Steam
+  and Epic games.
+- Sleep, Restart and Shut down at the bottom. Restart and Shut down need a second click, so a
+  slip never ends your session.
+- A Hibernate button can be added in Settings (it turns hibernation on in Windows if needed).
+</details>
+
+<details open>
+<summary><b>Flick windows</b></summary>
+
+Grab a window by its title bar, flick, and let go:
 - toward another monitor: it flies over and goes fullscreen there
-- up: fullscreen; down: minimised
+- up: fullscreen
+- down: minimised
+</details>
 
-**Start** — the Windows key and the Start button open AWM's own Start: search, pinned apps, Store
-apps, Steam and Epic games. Sleep, restart and shut down below (the last two need a second click);
-Hibernate can be added in Settings.
+<details open>
+<summary><b>EZ Image</b></summary>
 
-**EZ Image** — a scissors button on the taskbar.
-- Click it to snip (click a window to take just that window, or drag out an area; Space moves the
-  selection, edges snap to windows).
-- Every image you copy is kept. Flick off the scissors (or right-click it) for the gallery:
-  copy, edit, download, delete, pin, drag images into other apps.
-- The editor: crop handles, pen, rectangle, line, pixelate, rotate, undo/redo, Save as new or
-  Overwrite.
+- The scissors button on the taskbar snips: click a window to take just that window, or drag out
+  an area (Space moves the selection, and edges snap to windows).
+- Every image you copy is kept. Flick off the scissors (or right-click it) for the gallery: copy,
+  edit, download, delete, pin, or drag images into other apps.
+- The editor has crop handles, pen, rectangle, line, pixelate, rotate and undo/redo, then
+  **Save as new** or **Overwrite** (the edited image is copied too).
+</details>
 
-If AWM ever dies while the Windows taskbars are hidden, run `awm.exe --restore`.
+## Good to know
 
-## Build
+- Settings live in `%APPDATA%\AWM\awm.ini` (`key = value`). Any key can also be set with an
+  environment variable `AWM_<KEY>`. For a debug log, set `AWM_LOG` to a file path.
+- If AWM ever stops while the Windows taskbar is hidden, run `awm.exe --restore`.
 
-Needs Rust and a MinGW-w64 gcc on PATH (e.g. `winget install BrechtSanders.WinLibs.POSIX.UCRT`).
+## Build it yourself
+
+You need Rust and a MinGW-w64 gcc on PATH (for example
+`winget install BrechtSanders.WinLibs.POSIX.UCRT`).
 
 ```powershell
 cargo build --release
 ```
-Output: `target\x86_64-pc-windows-gnu\release\awm.exe`
 
-Releases build themselves: every push to main builds `awm.exe` on GitHub Actions and publishes it
-as a new release (v<major>.<minor>.<build>, taken from `Cargo.toml`).
+The program is at `target\x86_64-pc-windows-gnu\release\awm.exe`.
 
-## Config
-
-`%APPDATA%\AWM\awm.ini` (`key = value`); any key can also be set with an env var `AWM_<KEY>`.
-Debug log: set `AWM_LOG` to a file path.
-
-`legacy/` holds the old AutoHotkey prototype.
+Releases build themselves: every push to `main` builds `awm.exe` on GitHub Actions and publishes
+it as a new release (`v<major>.<minor>.<build>`, from `Cargo.toml`). The logo is `res/awm.svg`;
+`res/svgico.cs` turns it into the icon files. `legacy/` holds the old AutoHotkey prototype.

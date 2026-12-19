@@ -98,6 +98,7 @@ fn main() {
         let _ = timeBeginPeriod(1);
         let cfg = config::load();
         let _ = util::LOG_PATH.set(cfg.log.clone());
+        util::OFF.store(cfg.off, Ordering::Relaxed); // switched off last time: starts off
         // drag and drop onto the taskbars
         let _ = windows::Win32::System::Ole::OleInitialize(None);
         start::ENABLED.store(cfg.start_menu, Ordering::Relaxed);
@@ -133,7 +134,7 @@ fn main() {
         media::start();
         start::install_key_hook(hinst);
         taskbar::init(hinst, &cfg);
-        if cfg.progress {
+        if cfg.progress && !cfg.off {
             progress::start(); // receives apps' taskbar progress (downloads etc.)
         }
         let mut app = flick::App::new(cfg, hinst);

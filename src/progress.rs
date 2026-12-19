@@ -95,6 +95,9 @@ unsafe fn hook() {
 }
 
 pub fn start() {
+    if crate::util::awm_off() {
+        return; // AWM is switched off; tray::set_off starts it again
+    }
     unsafe {
         let Ok(m) = GetModuleHandleW(None) else { return };
         let inst = HINSTANCE(m.0);

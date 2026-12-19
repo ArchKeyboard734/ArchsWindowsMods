@@ -277,7 +277,7 @@ unsafe fn private_content() -> bool {
 
 /// Read what was just copied. Returns false if the clipboard was busy (try again shortly).
 unsafe fn grab(hwnd: HWND) -> bool {
-    if !ENABLED.load(Ordering::Relaxed) || PAUSED.load(Ordering::Relaxed) {
+    if !ENABLED.load(Ordering::Relaxed) || PAUSED.load(Ordering::Relaxed) || crate::util::awm_off() {
         return true;
     }
     let seq = GetClipboardSequenceNumber();

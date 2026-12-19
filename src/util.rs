@@ -15,6 +15,13 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 /// Log file from the ini (`log = path`); AWM_LOG wins.
 pub static LOG_PATH: OnceLock<String> = OnceLock::new();
 
+/// AWM is switched off as a whole: every module stands down (see tray::set_off).
+pub static OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn awm_off() -> bool {
+    OFF.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn log(msg: &str) {
     let path = std::env::var("AWM_LOG").ok().or_else(|| LOG_PATH.get().filter(|p| !p.is_empty()).cloned());
     if let Some(path) = path {

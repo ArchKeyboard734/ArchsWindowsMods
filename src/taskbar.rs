@@ -575,6 +575,19 @@ pub fn shutdown() {
     }
 }
 
+/// AWM was switched off (the bars go and the Windows taskbars come back) or on again (the bars
+/// come back as they were, if the custom taskbars are on).
+pub fn set_off(off: bool) {
+    unsafe {
+        if off {
+            destroy_all();
+        } else {
+            create_all();
+        }
+        apply_native();
+    }
+}
+
 pub fn command(id: usize) {
     unsafe {
         match id {
@@ -642,7 +655,7 @@ unsafe fn persist() {
 /// bars for monitors that appeared, removes bars of monitors that went away (their settings stay
 /// saved) and re-docks the rest. Runs at start and whenever the set of monitors changes.
 unsafe fn reconcile(fallback: bool) {
-    if !st(|s| s.enabled) {
+    if !st(|s| s.enabled) || crate::util::awm_off() {
         return;
     }
     let mons = monitors();
@@ -965,7 +978,7 @@ unsafe fn set_native_hidden(hide: bool) {
 
 /// Make the native taskbars match the settings (hidden only while custom bars are showing).
 unsafe fn apply_native() {
-    let hide = st(|s| s.enabled && s.native_hidden) && BARS.with(|b| !b.borrow().is_empty());
+    let hide = st(|s| s.enabled && s.native_hidden) && !crate::util::awm_off() && BARS.with(|b| !b.borrow().is_empty());
     if hide || NATIVE_ORIG.load(Ordering::Relaxed) >= 0 {
         set_native_hidden(hide);
     }

@@ -21,6 +21,10 @@ const ID_FLICK: usize = 1;
 const ID_EXIT: usize = 2;
 const ID_STARTUP: usize = 5;
 const ID_SETTINGS: usize = 6;
+const ID_OFF: usize = 7;
+static TRAY: AtomicIsize = AtomicIsize::new(0);
+const RED: (u8, u8, u8) = (0xE5, 0x1C, 0x23);
+const GREY: (u8, u8, u8) = (0x8A, 0x8A, 0x8A); // the star while AWM is off
 /// posted by a second launch of awm.exe: show the settings
 pub const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 
@@ -119,7 +123,35 @@ unsafe fn tray_data(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
 }
 
 fn tip_text() -> String {
-    "AWM".to_string()
+    if crate::util::awm_off() { "AWM (off)".to_string() } else { "AWM".to_string() }
+}
+
+/// Switch AWM off as a whole, or back on. Off: the custom bars go and the Windows taskbars come
+/// back, flick, the Start key, clipboard capture and taskbar progress stand down, and parked
+/// windows come back. Only the (grey) tray icon stays, to turn it on again. Each module keeps
+/// its own setting, so on again brings back exactly what was on.
+pub fn set_off(off: bool) {
+    if crate::util::awm_off() == off {
+        return;
+    }
+    crate::util::OFF.store(off, Ordering::Relaxed);
+    config::ini_set("off", if off { "true" } else { "false" });
+    crate::util::log(if off { "AWM switched off" } else { "AWM switched on" });
+    if off {
+        flick::restore_all_parked();
+        crate::progress::stop();
+    } else if config::load().progress {
+        crate::progress::start();
+    }
+    taskbar::set_off(off);
+    unsafe {
+        let hwnd = HWND(TRAY.load(Ordering::Relaxed) as *mut c_void);
+        let px = GetSystemMetrics(SM_CXSMICON).max(16);
+        let new = make_star_icon(px, if off { GREY } else { RED });
+        let old = ICON.swap(new.0 as isize, Ordering::Relaxed);
+        refresh_tray(hwnd);
+        let _ = DestroyIcon(HICON(old as *mut c_void));
+    }
 }
 
 unsafe fn refresh_tray(hwnd: HWND) {
@@ -145,10 +177,15 @@ unsafe fn check(on: bool) -> MENU_ITEM_FLAGS {
 unsafe fn show_menu(hwnd: HWND) {
     let st = taskbar::menu_state();
     let menu = CreatePopupMenu().unwrap();
+    let off = crate::util::awm_off();
+    let _ = AppendMenuW(menu, MF_STRING, ID_OFF, if off { w!("Turn AWM on") } else { w!("Turn AWM off") });
+    let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    // while AWM is off its modules can't be used (their settings are kept)
+    let dim = if off { MF_GRAYED } else { MENU_ITEM_FLAGS(0) };
     let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("Settings"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    let _ = AppendMenuW(menu, check(flick::ENABLED.load(Ordering::Relaxed)), ID_FLICK, w!("Flick windows"));
-    let _ = AppendMenuW(menu, check(st.enabled), taskbar::ID_TOGGLE, w!("Custom taskbars"));
+    let _ = AppendMenuW(menu, check(flick::ENABLED.load(Ordering::Relaxed)) | dim, ID_FLICK, w!("Flick windows"));
+    let _ = AppendMenuW(menu, check(st.enabled) | dim, taskbar::ID_TOGGLE, w!("Custom taskbars"));
     for (mi, cur) in st.bars.iter().enumerate() {
         let sub = CreatePopupMenu().unwrap();
         let off = wide("Off");
@@ -158,9 +195,9 @@ unsafe fn show_menu(hwnd: HWND) {
             let _ = AppendMenuW(sub, check(*cur == Some(e)), taskbar::ID_BAR_BASE + mi * 8 + k + 1, PCWSTR(name.as_ptr()));
         }
         let title = wide(&format!("Taskbar on monitor {}", mi + 1));
-        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING, sub.0 as usize, PCWSTR(title.as_ptr()));
+        let _ = AppendMenuW(menu, MF_POPUP | MF_STRING | dim, sub.0 as usize, PCWSTR(title.as_ptr()));
     }
-    let _ = AppendMenuW(menu, check(st.native_hidden), taskbar::ID_NATIVE, w!("Hide the Windows taskbars"));
+    let _ = AppendMenuW(menu, check(st.native_hidden) | dim, taskbar::ID_NATIVE, w!("Hide the Windows taskbars"));
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, check(crate::startup::is_enabled()), ID_STARTUP, w!("Start with Windows"));
     let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("Exit"));
@@ -193,6 +230,7 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 ID_FLICK => toggle_flick(hwnd),
                 ID_SETTINGS => crate::settings::open(),
                 ID_EXIT => QUIT.store(true, Ordering::Relaxed),
+                ID_OFF => set_off(!crate::util::awm_off()),
                 ID_STARTUP => crate::startup::set(!crate::startup::is_enabled()),
                 _ => taskbar::command(id),
             }
@@ -226,8 +264,9 @@ pub unsafe fn create(inst: HINSTANCE) -> HWND {
         None,
     )
     .unwrap();
+    TRAY.store(hwnd.0 as isize, Ordering::Relaxed);
     let px = GetSystemMetrics(SM_CXSMICON).max(16);
-    let icon = make_star_icon(px, (0xE5, 0x1C, 0x23));
+    let icon = make_star_icon(px, if crate::util::awm_off() { GREY } else { RED });
     ICON.store(icon.0 as isize, Ordering::Relaxed);
     let nid = tray_data(hwnd, icon, &tip_text());
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);

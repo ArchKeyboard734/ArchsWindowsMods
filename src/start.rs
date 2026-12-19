@@ -630,7 +630,7 @@ unsafe extern "system" fn win_tap_timer(_h: HWND, _m: u32, id: usize, _t: u32) {
 unsafe extern "system" fn kbd_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     if code >= 0 {
         let k = &*(lp.0 as *const KBDLLHOOKSTRUCT);
-        if k.dwExtraInfo != MAGIC && ENABLED.load(Ordering::Relaxed) {
+        if k.dwExtraInfo != MAGIC && ENABLED.load(Ordering::Relaxed) && !crate::util::awm_off() {
             let msg = wp.0 as u32;
             let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let up = msg == WM_KEYUP || msg == WM_SYSKEYUP;

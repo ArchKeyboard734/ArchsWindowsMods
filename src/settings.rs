@@ -40,6 +40,7 @@ enum Key {
     EzPause,
     Previews,
     Progress,
+    Off,
     Autostart,
     NativeHidden,
 }
@@ -68,7 +69,10 @@ const EZ_OPTS: &[Row] = &[
     Row { key: Key::EzExpire, title: "Delete after 60 minutes", desc: "Counted from each image's last edit; pinned ones stay", needs_taskbar: false },
     Row { key: Key::EzPause, title: "Pause", desc: "Don't keep copied images for now", needs_taskbar: false },
 ];
-const GENERAL: &[Row] = &[Row { key: Key::Autostart, title: "Start with Windows", desc: "Open AWM when you sign in", needs_taskbar: false }];
+const GENERAL: &[Row] = &[
+    Row { key: Key::Off, title: "AWM on", desc: "Off puts Windows back to normal; turn it on again from here or the tray icon", needs_taskbar: false },
+    Row { key: Key::Autostart, title: "Start with Windows", desc: "Open AWM when you sign in", needs_taskbar: false },
+];
 
 fn sections() -> [(&'static str, &'static [Row]); 4] {
     [("MODULES", MODULES), ("TASKBAR", TASKBAR_OPTS), ("EZ IMAGE", EZ_OPTS), ("GENERAL", GENERAL)]
@@ -86,6 +90,7 @@ fn get(k: Key) -> bool {
         Key::Previews => crate::hovercard::PREVIEWS.load(Ordering::Relaxed),
         Key::Progress => crate::progress::running(),
         Key::Autostart => crate::startup::is_enabled(),
+        Key::Off => !crate::util::awm_off(),
         Key::NativeHidden => crate::taskbar::menu_state().native_hidden,
     }
 }
@@ -135,6 +140,7 @@ fn toggle(k: Key) {
             crate::startup::set(on);
             config::ini_set("autostart", b(on));
         }
+        Key::Off => crate::tray::set_off(!on),
     }
 }
 

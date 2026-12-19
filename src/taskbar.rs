@@ -61,14 +61,6 @@ pub enum Edge {
 }
 
 impl Edge {
-    pub fn label(self) -> &'static str {
-        match self {
-            Edge::Left => "Left",
-            Edge::Top => "Top",
-            Edge::Right => "Right",
-            Edge::Bottom => "Bottom",
-        }
-    }
     fn abe(self) -> u32 {
         self as u32
     }

@@ -24,6 +24,7 @@ mod start;
 mod startup;
 mod sysinfo;
 mod traymirror;
+mod traysvc;
 mod taskbar;
 mod tray;
 mod util;
@@ -102,6 +103,7 @@ fn main() {
         // drag and drop onto the taskbars
         let _ = windows::Win32::System::Ole::OleInitialize(None);
         start::ENABLED.store(cfg.start_menu, Ordering::Relaxed);
+        start::HIBERNATE.store(cfg.start_hibernate, Ordering::Relaxed);
         hovercard::PREVIEWS.store(cfg.previews, Ordering::Relaxed);
         startup::ensure(cfg.autostart);
         startup::ensure_shortcut();
@@ -117,6 +119,10 @@ fn main() {
         };
         RegisterClassW(&ov_cls);
 
+        // Windows 11: AWM hosts the notification area itself (Explorer's is XAML there)
+        if !cfg.off && traysvc::wanted() {
+            traysvc::start();
+        }
         let tray = tray::create(hinst);
         sysinfo::init();
         quick::init(hinst);
@@ -160,6 +166,7 @@ fn main() {
 
         app.abort_flight();
         flick::restore_all_parked();
+        traysvc::stop();
         taskbar::shutdown();
         tray::destroy(tray);
         let _ = timeEndPeriod(1);

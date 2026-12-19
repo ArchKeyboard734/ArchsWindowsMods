@@ -62,6 +62,8 @@ pub struct Cfg {
     pub ez_expire_min: u32,
     /// EZ Image doesn't keep copies for now.
     pub ez_paused: bool,
+    /// Start offers Hibernate (click twice); off out of the box.
+    pub start_hibernate: bool,
     /// AWM switched off as a whole (everything back to normal Windows; the tray icon stays)
     pub off: bool,
     /// Start with Windows (kept in the ini too, so it can be put back after a move).
@@ -104,6 +106,7 @@ impl Default for Cfg {
             ez_max: 128,
             ez_expire_min: 0,
             ez_paused: false,
+            start_hibernate: false,
             off: false,
             autostart: None,
             log: String::new(),
@@ -154,6 +157,7 @@ impl Cfg {
             "ez_image" => self.ez_image = b,
             "ez_files" => self.ez_files = b,
             "ez_paused" => self.ez_paused = b,
+            "start_hibernate" => self.start_hibernate = b,
             "off" => self.off = b,
             "ez_max" => f.map(|x| self.ez_max = (x as u32).clamp(1, 1000)).unwrap_or(()),
             "ez_expire_min" => f.map(|x| self.ez_expire_min = x.max(0.0) as u32).unwrap_or(()),
@@ -165,7 +169,6 @@ impl Cfg {
 }
 
 pub fn load() -> Cfg {
-    migrate_from_sandbox();
     let mut c = Cfg::default();
     if let Ok(text) = std::fs::read_to_string(ini_path()) {
         for line in text.lines() {
@@ -205,26 +208,3 @@ pub fn ini_set(key: &str, value: &str) {
     let _ = std::fs::write(&path, out.join("\n") + "\n");
 }
 
-/// AWM started from inside a packaged app (the Claude app, while it was being built) saw that
-/// app's private copy of %APPDATA%, so its settings went there. When AWM runs on its own, take
-/// that copy over if it is newer than the real one.
-fn migrate_from_sandbox() {
-    let Ok(local) = std::env::var("LOCALAPPDATA") else { return };
-    let real = ini_path();
-    let Ok(dir) = std::fs::read_dir(PathBuf::from(local).join("Packages")) else { return };
-    let mtime = |p: &PathBuf| std::fs::metadata(p).and_then(|m| m.modified()).ok();
-    for e in dir.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if !name.starts_with("Claude_") {
-            continue;
-        }
-        let boxed = e.path().join("LocalCache").join("Roaming").join("AWM").join("awm.ini");
-        let (Some(b), r) = (mtime(&boxed), mtime(&real)) else { continue };
-        if r.map(|r| b > r).unwrap_or(true) {
-            let _ = std::fs::create_dir_all(real.parent().unwrap());
-            if std::fs::copy(&boxed, &real).is_ok() {
-                crate::util::log(&format!("settings taken over from {}", boxed.display()));
-            }
-        }
-    }
-}

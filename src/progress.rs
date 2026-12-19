@@ -61,7 +61,7 @@ thread_local! {
 }
 
 fn tray() -> Option<HWND> {
-    unsafe { FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok().filter(|h| !h.0.is_null()) }
+    unsafe { crate::traysvc::explorer_tray() }
 }
 
 const PROP: PCWSTR = w!("TaskbandHWND");

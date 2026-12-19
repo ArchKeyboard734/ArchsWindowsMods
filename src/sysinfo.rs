@@ -28,6 +28,21 @@ pub struct Net {
     pub vpn_connected: bool,
     pub vpn_text: String,
     pub vpn: Vpn,
+    /// the PC has Wi-Fi, and whether its radio is on
+    pub wifi_present: bool,
+    pub wifi_on: bool,
+    /// the Wi-Fi networks in range, strongest first
+    pub networks: Vec<WifiNet>,
+}
+
+#[derive(Clone, Default, PartialEq)]
+pub struct WifiNet {
+    pub ssid: String,
+    pub signal: u32, // 0..=100
+    pub secured: bool,
+    pub connected: bool,
+    /// the saved profile it connects with (empty: never joined)
+    pub profile: String,
 }
 
 /// Details of the Mullvad connection (from `mullvad status --json`).
@@ -322,17 +337,164 @@ fn feature_name(f: &str) -> String {
     .to_string()
 }
 
-unsafe fn wifi_state() -> (bool, String, u32) {
+// ============================================================================
+//  Wi-Fi: on/off, nearby networks, connect
+// ============================================================================
+static SCAN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static POKE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Look for networks now (the network menu opened).
+pub fn wifi_scan() {
+    SCAN.store(true, std::sync::atomic::Ordering::Relaxed);
+    POKE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Turn the Wi-Fi radio on or off, the way Windows' own Wi-Fi button does (Windows then uses
+/// Ethernet, if it is plugged in). Runs in the background.
+pub fn set_wifi(on: bool) {
+    std::thread::spawn(move || unsafe {
+        use windows::Devices::Radios::{Radio, RadioKind, RadioState};
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _ = Radio::RequestAccessAsync().and_then(|o| o.join());
+        let mut done = false;
+        if let Ok(list) = Radio::GetRadiosAsync().and_then(|o| o.join()) {
+            for i in 0..list.Size().unwrap_or(0) {
+                let Ok(r) = list.GetAt(i) else { continue };
+                if r.Kind().ok() != Some(RadioKind::WiFi) {
+                    continue;
+                }
+                let st = if on { RadioState::On } else { RadioState::Off };
+                match r.SetStateAsync(st).and_then(|o| o.join()) {
+                    Ok(s) => {
+                        done = true;
+                        crate::util::log(&format!("wifi: turned {} ({:?})", if on { "on" } else { "off" }, s.0));
+                    }
+                    Err(e) => crate::util::log(&format!("wifi: switching failed: {e}")),
+                }
+            }
+        }
+        if !done {
+            crate::util::log("wifi: no Wi-Fi radio to switch");
+        }
+        POKE.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// Join a network that has a saved profile; leave the current one with `None`.
+pub fn wifi_connect(profile: Option<String>) {
+    std::thread::spawn(move || unsafe {
+        let mut ver = 0u32;
+        let mut h = HANDLE::default();
+        if WlanOpenHandle(2, None, &mut ver, &mut h) != 0 {
+            return;
+        }
+        let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
+        if WlanEnumInterfaces(h, None, &mut list) == 0 && !list.is_null() && (*list).dwNumberOfItems > 0 {
+            let guid = (*list).InterfaceInfo[0].InterfaceGuid;
+            let r = match &profile {
+                Some(p) => {
+                    let w = wide(p);
+                    let params = WLAN_CONNECTION_PARAMETERS {
+                        wlanConnectionMode: wlan_connection_mode_profile,
+                        strProfile: PCWSTR(w.as_ptr()),
+                        pDot11Ssid: std::ptr::null_mut(),
+                        pDesiredBssidList: std::ptr::null_mut(),
+                        dot11BssType: dot11_BSS_type_any,
+                        dwFlags: 0,
+                    };
+                    WlanConnect(h, &guid, &params, None)
+                }
+                None => WlanDisconnect(h, &guid, None),
+            };
+            if r != 0 {
+                crate::util::log(&format!("wifi: {} failed ({r})", if profile.is_some() { "connecting" } else { "disconnecting" }));
+            }
+            WlanFreeMemory(list as *const c_void);
+        }
+        let _ = WlanCloseHandle(h, None);
+        POKE.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}
+
+/// The networks in range on interface `guid`, one entry per name, strongest first.
+unsafe fn wifi_networks(h: HANDLE, guid: &windows::core::GUID) -> Vec<WifiNet> {
+    let mut out: Vec<WifiNet> = Vec::new();
+    let mut list: *mut WLAN_AVAILABLE_NETWORK_LIST = std::ptr::null_mut();
+    if WlanGetAvailableNetworkList(h, guid, 0, None, &mut list) != 0 || list.is_null() {
+        return out;
+    }
+    let n = (*list).dwNumberOfItems as usize;
+    let first = (*list).Network.as_ptr();
+    for i in 0..n {
+        let a = &*first.add(i);
+        let len = (a.dot11Ssid.uSSIDLength as usize).min(32);
+        if len == 0 {
+            continue; // hidden network
+        }
+        let ssid = String::from_utf8_lossy(&a.dot11Ssid.ucSSID[..len]).to_string();
+        let pl = a.strProfileName.iter().position(|c| *c == 0).unwrap_or(a.strProfileName.len());
+        let net = WifiNet {
+            ssid,
+            signal: a.wlanSignalQuality,
+            secured: a.bSecurityEnabled.as_bool(),
+            connected: a.dwFlags & 1 != 0, // WLAN_AVAILABLE_NETWORK_CONNECTED
+            profile: String::from_utf16_lossy(&a.strProfileName[..pl]),
+        };
+        match out.iter_mut().find(|x| x.ssid == net.ssid) {
+            Some(x) => {
+                x.connected |= net.connected;
+                x.signal = x.signal.max(net.signal);
+                if x.profile.is_empty() {
+                    x.profile = net.profile;
+                }
+            }
+            None => out.push(net),
+        }
+    }
+    WlanFreeMemory(list as *const c_void);
+    out.sort_by(|a, b| b.connected.cmp(&a.connected).then(b.signal.cmp(&a.signal)));
+    out
+}
+
+struct WifiInfo {
+    up: bool,
+    ssid: String,
+    signal: u32,
+    present: bool,
+    on: bool,
+    nets: Vec<WifiNet>,
+}
+
+unsafe fn wifi_state() -> WifiInfo {
     let mut ver = 0u32;
     let mut h = HANDLE::default();
+    let mut out = WifiInfo { up: false, ssid: String::new(), signal: 0, present: false, on: false, nets: Vec::new() };
     if WlanOpenHandle(2, None, &mut ver, &mut h) != 0 {
-        return (false, String::new(), 0);
+        return out;
     }
-    let mut result = (false, String::new(), 0u32);
     let mut list: *mut WLAN_INTERFACE_INFO_LIST = std::ptr::null_mut();
     if WlanEnumInterfaces(h, None, &mut list) == 0 && !list.is_null() {
         let n = (*list).dwNumberOfItems as usize;
         let first = (*list).InterfaceInfo.as_ptr();
+        if n > 0 {
+            let guid = (*first).InterfaceGuid;
+            out.present = true;
+            // the radio: on when every part of it is on, in software and by its hardware switch
+            let mut size = 0u32;
+            let mut data: *mut c_void = std::ptr::null_mut();
+            if WlanQueryInterface(h, &guid, wlan_intf_opcode_radio_state, None, &mut size, &mut data, None) == 0 && !data.is_null() {
+                let rs = &*(data as *const WLAN_RADIO_STATE);
+                let k = (rs.dwNumberOfPhys as usize).min(rs.PhyRadioState.len());
+                out.on = k > 0 && rs.PhyRadioState[..k].iter().all(|p| p.dot11SoftwareRadioState == dot11_radio_state_on && p.dot11HardwareRadioState == dot11_radio_state_on);
+                WlanFreeMemory(data);
+            }
+            if out.on {
+                if SCAN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                    let _ = WlanScan(h, &guid, None, None, None);
+                }
+                out.nets = wifi_networks(h, &guid);
+            }
+        }
         for i in 0..n {
             let info = &*first.add(i);
             if info.isState != wlan_interface_state_connected {
@@ -347,7 +509,9 @@ unsafe fn wifi_state() -> (bool, String, u32) {
                 let ssid = &attr.wlanAssociationAttributes.dot11Ssid;
                 let len = (ssid.uSSIDLength as usize).min(32);
                 let name = String::from_utf8_lossy(&ssid.ucSSID[..len]).to_string();
-                result = (true, name, attr.wlanAssociationAttributes.wlanSignalQuality);
+                out.up = true;
+                out.ssid = name;
+                out.signal = attr.wlanAssociationAttributes.wlanSignalQuality;
                 WlanFreeMemory(data);
                 break;
             }
@@ -355,7 +519,7 @@ unsafe fn wifi_state() -> (bool, String, u32) {
         WlanFreeMemory(list as *const c_void);
     }
     let _ = WlanCloseHandle(h, None);
-    result
+    out
 }
 
 unsafe fn ethernet_up() -> bool {
@@ -410,7 +574,7 @@ fn worker() {
     let mut bt = (false, 0u32);
     loop {
         unsafe {
-            let (wifi_up, ssid, signal) = wifi_state();
+            let wf = wifi_state();
             let eth_up = ethernet_up();
             if tick % 2 == 0 {
                 vpn = vpn_status();
@@ -419,9 +583,12 @@ fn worker() {
                 bt = bluetooth_state();
             }
             let n = Net {
-                wifi_up,
-                ssid,
-                signal,
+                wifi_up: wf.up,
+                ssid: wf.ssid,
+                signal: wf.signal,
+                wifi_present: wf.present,
+                wifi_on: wf.on,
+                networks: wf.nets,
                 eth_up,
                 bt_present: bt.0,
                 bt_connected: bt.1,
@@ -435,6 +602,12 @@ fn worker() {
             }
         }
         tick = tick.wrapping_add(1);
-        std::thread::sleep(std::time::Duration::from_millis(2000));
+        // every 2 s, or at once when something changed (a switch, a scan asked for)
+        for _ in 0..20 {
+            if POKE.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
     }
 }

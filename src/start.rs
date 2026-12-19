@@ -469,11 +469,12 @@ fn package_logo(target: &str) -> Option<String> {
 fn manifest_logo(root: &Path, app: &str) -> Option<String> {
     let xml = std::fs::read(root.join("AppxManifest.xml")).ok()?;
     let xml = String::from_utf8_lossy(&xml);
-    let id = format!("Id=\"{app}\"");
+    // app ids are matched without regard to case (window app ids are often lowercased)
+    let id = format!("id=\"{}\"", app.to_lowercase());
     let mut sect = None;
     for (i, _) in xml.match_indices("<Application ") {
         let rest = &xml[i..];
-        if rest[..rest.find('>')?].contains(&id) {
+        if rest[..rest.find('>')?].to_lowercase().contains(&id) {
             let end = rest[1..].find("<Application ").map(|e| e + 1).unwrap_or(rest.len());
             sect = Some(&rest[..end]);
             break;
@@ -2047,6 +2048,23 @@ unsafe fn launch_icon(app: &App) -> isize {
     if h != 0 {
         MADE.with(|m| m.borrow_mut().insert(key, h));
     }
+    h
+}
+
+/// The logo of the Store app with app id `aumid` as an HICON the size of a normal app icon, for
+/// its windows on the taskbar. Kept for the life of AWM, one per app (0 when it has none).
+pub fn appsfolder_icon(aumid: &str) -> isize {
+    thread_local! {
+        static MADE: RefCell<HashMap<String, isize>> = RefCell::new(HashMap::new());
+    }
+    if let Some(h) = MADE.with(|m| m.borrow().get(aumid).copied()) {
+        return h;
+    }
+    let h = unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        load_icon(&Ico::Shell(format!("shell:AppsFolder\\{aumid}"))).map(|px| pixels_icon(&px)).unwrap_or(0)
+    };
+    MADE.with(|m| m.borrow_mut().insert(aumid.to_string(), h));
     h
 }
 

@@ -479,5 +479,9 @@ pub fn moved(hwnd: HWND, pos: (i32, i32)) {
             }
         }
     });
+    // once the opening animation is over, frames go where the window is: move the window too
+    unsafe {
+        let _ = SetWindowPos(hwnd, None, pos.0, pos.1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
     compose(hwnd);
 }

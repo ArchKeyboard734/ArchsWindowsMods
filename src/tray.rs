@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -23,8 +22,6 @@ const ID_STARTUP: usize = 5;
 const ID_SETTINGS: usize = 6;
 const ID_OFF: usize = 7;
 static TRAY: AtomicIsize = AtomicIsize::new(0);
-const RED: (u8, u8, u8) = (0xE5, 0x1C, 0x23);
-const GREY: (u8, u8, u8) = (0x8A, 0x8A, 0x8A); // the star while AWM is off
 /// posted by a second launch of awm.exe: show the settings
 pub const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 
@@ -32,108 +29,22 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-fn point_in_poly(poly: &[(f64, f64)], x: f64, y: f64) -> bool {
-    let mut inside = false;
-    let mut j = poly.len() - 1;
-    for i in 0..poly.len() {
-        let (xi, yi) = poly[i];
-        let (xj, yj) = poly[j];
-        if (yi > y) != (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi {
-            inside = !inside;
-        }
-        j = i;
-    }
-    inside
-}
-
-/// The AWM logo as straight-alpha BGRA, size x size, top-down: an outlined five-point star with
-/// an A in its top point and an M in the middle. Below 28 px the letters can't be read, so
-/// small sizes are the outlined star alone, a little bolder.
-pub fn star_pixels(size: i32, rgb: (u8, u8, u8)) -> Vec<u8> {
-    let s = size as f64;
-    let r_out = s * 0.49;
-    let (cx, cy) = (s / 2.0, s / 2.0 + r_out * 0.06);
-    let r_in = r_out * 0.40;
-    let small = size < 28;
-    let t = if small { (r_out * 0.2).max(1.6) } else { r_out * 0.13 }; // outline width
-    let lw = (r_out * 0.10).max(1.15); // letter stroke width
-    let poly: Vec<(f64, f64)> = (0..10)
-        .map(|k| {
-            let a = -std::f64::consts::FRAC_PI_2 + k as f64 * std::f64::consts::PI / 5.0;
-            let r = if k % 2 == 0 { r_out } else { r_in };
-            (cx + r * a.cos(), cy + r * a.sin())
-        })
-        .collect();
-    // the letters' strokes, in r_out units from the centre: A, then M
-    const LETTERS: [[f64; 4]; 7] = [
-        [0.0, -0.70, -0.15, -0.27],
-        [0.0, -0.70, 0.15, -0.27],
-        [-0.085, -0.42, 0.085, -0.42],
-        [-0.21, 0.25, -0.21, -0.17],
-        [-0.21, -0.17, 0.0, 0.11],
-        [0.0, 0.11, 0.21, -0.17],
-        [0.21, -0.17, 0.21, 0.25],
-    ];
-    let seg = |px: f64, py: f64, a: (f64, f64), b: (f64, f64)| {
-        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let k = (((px - a.0) * dx + (py - a.1) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-        ((a.0 + k * dx - px).powi(2) + (a.1 + k * dy - py).powi(2)).sqrt()
-    };
-    let ink = |x: f64, y: f64| -> bool {
-        if !point_in_poly(&poly, x, y) {
-            return false;
-        }
-        let edge = (0..10).map(|i| seg(x, y, poly[(i + 9) % 10], poly[i])).fold(f64::MAX, f64::min);
-        if edge < t {
-            return true;
-        }
-        !small && LETTERS.iter().any(|g| seg(x, y, (cx + g[0] * r_out, cy + g[1] * r_out), (cx + g[2] * r_out, cy + g[3] * r_out)) < lw / 2.0)
-    };
-    let mut px = vec![0u8; (size * size * 4) as usize];
-    const SS: i32 = 5;
-    for y in 0..size {
-        for x in 0..size {
-            let mut hit = 0;
-            for sy in 0..SS {
-                for sx in 0..SS {
-                    if ink(x as f64 + (sx as f64 + 0.5) / SS as f64, y as f64 + (sy as f64 + 0.5) / SS as f64) {
-                        hit += 1;
-                    }
-                }
-            }
-            let i = ((y * size + x) * 4) as usize;
-            px[i] = rgb.2;
-            px[i + 1] = rgb.1;
-            px[i + 2] = rgb.0;
-            px[i + 3] = (hit * 255 / (SS * SS)) as u8;
+/// AWM's logo (res/awm.svg, compiled into the exe as icon 1; the grey "AWM is off" copy is
+/// icon 2) at `size` px, picked by Windows from the sizes the icon file holds.
+pub fn logo_icon(size: i32, off: bool) -> HICON {
+    unsafe {
+        let inst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
+        let id = PCWSTR(if off { 2 } else { 1 } as *const u16);
+        match LoadImageW(inst, id, IMAGE_ICON, size, size, LR_DEFAULTCOLOR) {
+            Ok(h) => HICON(h.0),
+            Err(_) => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
         }
     }
-    px
 }
 
-/// The red star as an icon of `size` px.
+/// The (red) logo as an icon of `size` px.
 pub fn star_icon(size: i32) -> HICON {
-    unsafe { make_star_icon(size, (0xE5, 0x1C, 0x23)) }
-}
-
-unsafe fn make_star_icon(size: i32, rgb: (u8, u8, u8)) -> HICON {
-    let px = star_pixels(size, rgb);
-    let mut bmi: BITMAPINFO = zeroed();
-    bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
-    bmi.bmiHeader.biWidth = size;
-    bmi.bmiHeader.biHeight = -size;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB.0;
-    let mut bits: *mut c_void = std::ptr::null_mut();
-    let color = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
-    std::ptr::copy_nonoverlapping(px.as_ptr(), bits as *mut u8, px.len());
-    let mask = CreateBitmap(size, size, 1, 1, None);
-    let ii = ICONINFO { fIcon: TRUE, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: color };
-    let icon = CreateIconIndirect(&ii).unwrap();
-    let _ = DeleteObject(color.into());
-    let _ = DeleteObject(mask.into());
-    icon
+    logo_icon(size, false)
 }
 
 unsafe fn tray_data(hwnd: HWND, icon: HICON, tip: &str) -> NOTIFYICONDATAW {
@@ -180,7 +91,7 @@ pub fn set_off(off: bool) {
     unsafe {
         let hwnd = HWND(TRAY.load(Ordering::Relaxed) as *mut c_void);
         let px = GetSystemMetrics(SM_CXSMICON).max(16);
-        let new = make_star_icon(px, if off { GREY } else { RED });
+        let new = logo_icon(px, off);
         let old = ICON.swap(new.0 as isize, Ordering::Relaxed);
         refresh_tray(hwnd);
         let _ = DestroyIcon(HICON(old as *mut c_void));
@@ -299,7 +210,7 @@ pub unsafe fn create(inst: HINSTANCE) -> HWND {
     .unwrap();
     TRAY.store(hwnd.0 as isize, Ordering::Relaxed);
     let px = GetSystemMetrics(SM_CXSMICON).max(16);
-    let icon = make_star_icon(px, if crate::util::awm_off() { GREY } else { RED });
+    let icon = logo_icon(px, crate::util::awm_off());
     ICON.store(icon.0 as isize, Ordering::Relaxed);
     let nid = tray_data(hwnd, icon, &tip_text());
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);

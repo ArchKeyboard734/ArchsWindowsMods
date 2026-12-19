@@ -22,7 +22,6 @@ const BORDER: Col = c(74, 74, 74);
 const TEXT: Col = c(242, 242, 242);
 const DIM: Col = c(150, 150, 150);
 const ON: Col = c(236, 236, 236);
-const RED: Col = c(229, 28, 35);
 
 const W: f64 = 440.0;
 const PAD: f64 = 20.0;
@@ -311,15 +310,22 @@ unsafe fn paint(p: &mut Set) {
     let pad = d(PAD);
 
     // header: the red star, the name, and a close button
-    let (sx, sy, sr) = ((pad + d(14.0)) as f32, d(38.0) as f32, 15.0 * s);
-    let star: Vec<(f32, f32)> = (0..10)
-        .map(|i| {
-            let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
-            let r = if i % 2 == 0 { sr } else { sr * 0.382 };
-            (sx + r * a.cos(), sy + r * a.sin())
-        })
-        .collect();
-    cv.poly(&star, RED, 1.0);
+    // AWM's logo, kept loaded at the size it is drawn
+    let lsz = d(32.0);
+    thread_local! { static LOGO: std::cell::Cell<(i32, isize)> = const { std::cell::Cell::new((0, 0)) }; }
+    let logo = LOGO.with(|c| {
+        let (z, h) = c.get();
+        if z == lsz && h != 0 {
+            return h;
+        }
+        if h != 0 {
+            let _ = DestroyIcon(HICON(h as *mut c_void));
+        }
+        let h = crate::tray::star_icon(lsz).0 as isize;
+        c.set((lsz, h));
+        h
+    });
+    let _ = DrawIconEx(dc, pad + d(14.0) - lsz / 2, d(38.0) - lsz / 2, HICON(logo as *mut c_void), lsz, lsz, 0, None, DI_NORMAL);
     let tx = pad + d(38.0);
     text(dc, p.f_big, "AWM", R { l: tx, t: d(18.0), r: p.w - d(60.0), b: d(42.0) }, TEXT, DT_LEFT | DT_BOTTOM | DT_SINGLELINE);
     text(dc, p.f_small, "Arch's Windows Mods", R { l: tx, t: d(42.0), r: p.w - d(60.0), b: d(60.0) }, DIM, DT_LEFT | DT_TOP | DT_SINGLELINE);

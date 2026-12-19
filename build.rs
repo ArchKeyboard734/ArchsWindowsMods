@@ -1,6 +1,8 @@
-//! Links in AWM's icon (the red star with A and M, res/awm.ico) so the exe shows it in Explorer, Search and
+//! Links in AWM's logo (res/awm.svg, as res/awm.ico, plus the grey res/awm-off.ico for "AWM is
+//! off") so the exe shows it in Explorer, Search and
 //! the Start menu. res/awm-icon.o is that icon already compiled as a resource (by windres:
 //! `windres -O coff -i res/awm.rc -o res/awm-icon.o`), so building needs no resource compiler.
+//! The .ico files are made from the SVG by res/svgico.cs. The tray and Settings load them too.
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     println!("cargo:rerun-if-changed=res/awm-icon.o");

@@ -43,6 +43,8 @@ const WM_APPBAR: u32 = WM_APP + 2;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const TIMER_TIP: usize = 2;
 const TIMER_ANIM: usize = 3;
+/// a bar resize taken over from a window's border: follows the mouse until the button is up
+const TIMER_GRIP: usize = 4;
 
 const BG: Col = c(27, 27, 27);
 const LINE: Col = c(58, 58, 58);
@@ -445,6 +447,7 @@ thread_local! {
     static TIMER: Cell<usize> = const { Cell::new(0) };
     static TIMER2: Cell<usize> = const { Cell::new(0) };
     static SHOW_HOOK: Cell<isize> = const { Cell::new(0) };
+    static SIZE_HOOK: Cell<isize> = const { Cell::new(0) };
     static TB_CREATED_MSG: Cell<u32> = const { Cell::new(0) };
     // windows asking for attention (FlashWindow): when it started, and when it was answered
     static ATTN: RefCell<HashMap<isize, (f64, Option<f64>)>> = RefCell::new(HashMap::new());
@@ -513,6 +516,12 @@ pub fn menu_state() -> MenuState {
     MenuState { enabled, native_hidden, bars }
 }
 
+/// Settings: put monitor `mon`'s bar on an edge (k = 1..=4: left, top, right, bottom) or take
+/// it away (k = 0).
+pub fn place_bar(mon: usize, k: usize) {
+    unsafe { set_bar(mon, k) }
+}
+
 pub fn init(inst: HINSTANCE, cfg: &Cfg) {
     unsafe {
         INST.with(|i| i.set(inst.0 as isize));
@@ -565,6 +574,8 @@ pub fn init(inst: HINSTANCE, cfg: &Cfg) {
         use windows::Win32::UI::Accessibility::SetWinEventHook;
         let hook = SetWinEventHook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW, None, Some(native_shown), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         SHOW_HOOK.with(|h| h.set(hook.0 as isize));
+        let hook2 = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZESTART, None, Some(sizing_started), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        SIZE_HOOK.with(|h| h.set(hook2.0 as isize));
         // apps asking for attention (FlashWindowEx) are announced to shell hook windows
         let cls = WNDCLASSW { lpfnWndProc: Some(hook_proc), hInstance: inst, lpszClassName: w!("AWMShellHook"), ..zeroed() };
         RegisterClassW(&cls);
@@ -585,9 +596,11 @@ pub fn shutdown() {
         if t2 != 0 {
             let _ = KillTimer(None, t2);
         }
-        let hook = SHOW_HOOK.with(|h| h.replace(0));
-        if hook != 0 {
-            let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(windows::Win32::UI::Accessibility::HWINEVENTHOOK(hook as *mut c_void));
+        for cell in [&SHOW_HOOK, &SIZE_HOOK] {
+            let hook = cell.with(|h| h.replace(0));
+            if hook != 0 {
+                let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(windows::Win32::UI::Accessibility::HWINEVENTHOOK(hook as *mut c_void));
+            }
         }
         quick::close();
         destroy_all();
@@ -627,8 +640,15 @@ pub fn command(id: usize) {
                 } else {
                     destroy_all();
                 }
-                apply_native();
                 config::ini_set("taskbar", if on { "true" } else { "false" });
+                // every bar was taken away before: turning the taskbars on brings one back on
+                // the main screen, or "on" would show nothing at all
+                if on && !crate::util::awm_off() && BARS.with(|b| b.borrow().is_empty()) {
+                    let mons = monitors();
+                    let main = mons.iter().position(|m| m.primary).unwrap_or(0);
+                    set_bar(main, 4);
+                }
+                apply_native();
             }
             ID_NATIVE => {
                 let v = !st(|s| s.native_hidden);
@@ -1015,6 +1035,55 @@ unsafe extern "system" fn native_shown(_: windows::Win32::UI::Accessibility::HWI
     if matches!(class_name(hwnd).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
+}
+
+/// A window resized from the edge that touches a bar: its own thin border sits right against the
+/// bar's grip, so aiming at the grip often grabs the window instead (and nobody wants a window
+/// pulled over the taskbar). The window's resize is cancelled (Esc) and the bar is resized instead.
+unsafe extern "system" fn sizing_started(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+    if id_object != 0 || hwnd.0.is_null() || locked() || crate::util::awm_off() || GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 {
+        return;
+    }
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let target = BARS.with(|b| {
+        let b = b.try_borrow().ok()?;
+        b.iter().find_map(|bar| {
+            let r = bar.rect;
+            let reach = (12.0 * bar.scale).round() as i32;
+            let (d, along) = match bar.cfg.edge {
+                Edge::Left => (pt.x - r.r, pt.y >= r.t && pt.y < r.b),
+                Edge::Right => (r.l - 1 - pt.x, pt.y >= r.t && pt.y < r.b),
+                Edge::Top => (pt.y - r.b, pt.x >= r.l && pt.x < r.r),
+                Edge::Bottom => (r.t - 1 - pt.y, pt.x >= r.l && pt.x < r.r),
+            };
+            (along && (0..=reach).contains(&d)).then_some((bar.hwnd, bar.cfg.edge))
+        })
+    });
+    let Some((bh, edge)) = target else { return };
+    // only a resize from the window's side that faces the bar (moving it is left alone)
+    let lp = (((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF)) as isize;
+    let mut res = 0usize;
+    if SendMessageTimeoutW(hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(lp), SMTO_ABORTIFHUNG, 50, Some(&mut res)).0 == 0 {
+        return;
+    }
+    let sides: [u32; 3] = match edge {
+        Edge::Left => [HTLEFT, HTTOPLEFT, HTBOTTOMLEFT],
+        Edge::Right => [HTRIGHT, HTTOPRIGHT, HTBOTTOMRIGHT],
+        Edge::Top => [HTTOP, HTTOPLEFT, HTTOPRIGHT],
+        Edge::Bottom => [HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT],
+    };
+    if !sides.contains(&(res as u32)) {
+        return;
+    }
+    let _ = PostMessageW(Some(hwnd), WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(1));
+    let _ = PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0xC000_0001u32 as isize));
+    with_bar_only(bh, |bar| {
+        bar.mode = Mode::Grip;
+        bar.press = Some(Press { hit: Hit::Grip, sx: 0, sy: 0 });
+    });
+    SetTimer(Some(bh), TIMER_GRIP, 15, None);
 }
 
 /// Make the native taskbars match the settings (hidden only while custom bars are showing).
@@ -1857,7 +1926,23 @@ unsafe fn draw_app_icon(
         let b = R { l: cx - hs, t: cy - hs, r: cx + hs, b: cy + hs };
         cv.rrect(b, 6.0 * s, c(84, 84, 84), 1.0);
         let ch: String = letter.to_uppercase().collect();
-        text(dc, font, &ch, b, c(235, 235, 235), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        // a font of its own, sized to the square: the clock's grows with the bar's width
+        thread_local! { static LETTER: Cell<(i32, isize)> = const { Cell::new((0, 0)) }; }
+        let px = (15.0 * s).round() as i32;
+        let f = LETTER.with(|l| {
+            let (z, f) = l.get();
+            if z == px && f != 0 {
+                return f;
+            }
+            if f != 0 {
+                let _ = DeleteObject(HGDIOBJ(f as *mut c_void));
+            }
+            let f = make_font(px, 600);
+            l.set((px, f));
+            f
+        });
+        let _ = font;
+        text(dc, f, &ch, b, c(235, 235, 235), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 }
 
@@ -2320,6 +2405,19 @@ unsafe fn query_icon(hwnd: HWND) -> isize {
     0
 }
 
+/// The app id Windows groups a window under (System.AppUserModel.ID), if it has one.
+unsafe fn window_aumid(hwnd: HWND) -> Option<String> {
+    use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+    use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, SHGetPropertyStoreForWindow};
+    let store: IPropertyStore = SHGetPropertyStoreForWindow(hwnd).ok()?;
+    let key = PROPERTYKEY { fmtid: windows::core::GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3), pid: 5 };
+    let v = store.GetValue(&key).ok()?;
+    let p = PropVariantToStringAlloc(&v).ok()?;
+    let s = p.to_string().ok();
+    windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const c_void));
+    s.filter(|s| !s.is_empty())
+}
+
 pub(crate) unsafe fn exe_path(hwnd: HWND) -> String {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
@@ -2617,6 +2715,16 @@ impl Shared {
                 e.path = inf.path.clone();
                 changed = true;
             }
+            // a Store app (Windows Settings, Calculator, ...) lives in a frame window of
+            // ApplicationFrameHost, which has no icon: the app's own logo, by its app id
+            if e.icon == 0 && e.path.to_ascii_lowercase().ends_with("\\applicationframehost.exe") {
+                let ic = self.frame_icon(e.hwnd);
+                if ic != 0 {
+                    e.icon = ic;
+                    e.own = false;
+                    changed = true;
+                }
+            }
             // no icon of its own (yet): fall back to the program's icon
             if e.icon == 0 && !e.path.is_empty() {
                 let ic = self.exe_icon(&e.path);
@@ -2685,6 +2793,17 @@ impl Shared {
         let mut small = HICON::default();
         let n = ExtractIconExW(PCWSTR(p.as_ptr()), 0, None, Some(&mut small), 1);
         let h = if n > 0 { small.0 as isize } else { 0 };
+        self.exe_icons.insert(key, h);
+        h
+    }
+
+    unsafe fn frame_icon(&mut self, hwnd: isize) -> isize {
+        let Some(id) = window_aumid(HWND(hwnd as *mut c_void)) else { return 0 };
+        let key = format!("aumid:{id}");
+        if let Some(i) = self.exe_icons.get(&key) {
+            return *i;
+        }
+        let h = crate::start::appsfolder_icon(&id);
         self.exe_icons.insert(key, h);
         h
     }
@@ -3532,6 +3651,21 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER => {
+            if wp.0 == TIMER_GRIP {
+                // a resize taken over from a window (see sizing_started): the bar doesn't have
+                // the mouse, so it follows it from here until the button is let go
+                use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+                let gripping = with_bar_only(hwnd, |b| b.mode == Mode::Grip).unwrap_or(false);
+                if gripping && GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 {
+                    SendMessageW(hwnd, WM_MOUSEMOVE, None, None);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TIMER_GRIP);
+                    if gripping {
+                        SendMessageW(hwnd, WM_LBUTTONUP, None, None);
+                    }
+                }
+                return LRESULT(0);
+            }
             if wp.0 == TIMER_ANIM {
                 let _ = KillTimer(Some(hwnd), TIMER_ANIM);
                 let _ = InvalidateRect(Some(hwnd), None, false);

@@ -23,8 +23,9 @@ const TEXT: Col = c(242, 242, 242);
 const DIM: Col = c(150, 150, 150);
 const ON: Col = c(236, 236, 236);
 
-const W: f64 = 440.0;
-const PAD: f64 = 20.0;
+const COL_W: f64 = 400.0; // each of the two columns
+const PAD: f64 = 20.0; // around the edge, and between the columns
+const W: f64 = PAD + COL_W + PAD + COL_W + PAD;
 const ROW_H: f64 = 46.0; // rows of a section sit together in one card
 const MASTER_H: f64 = 56.0; // the AWM on/off card above the sections
 const SEC_GAP: f64 = 12.0; // after each section's card
@@ -77,6 +78,29 @@ const GENERAL: &[Row] = &[
 
 fn sections() -> [(&'static str, &'static [Row]); 5] {
     [("MODULES", MODULES), ("TASKBAR", TASKBAR_OPTS), ("START", START_OPTS), ("EZ IMAGE", EZ_OPTS), ("GENERAL", GENERAL)]
+}
+
+/// What a column holds, top to bottom.
+#[derive(Clone, Copy)]
+enum Block {
+    Rows(&'static str, &'static [Row]),
+    /// where each screen's taskbar is
+    Places,
+}
+
+/// The two columns of the window.
+fn columns() -> [Vec<Block>; 2] {
+    [
+        vec![Block::Rows("MODULES", MODULES), Block::Rows("TASKBAR", TASKBAR_OPTS), Block::Rows("START", START_OPTS)],
+        vec![Block::Places, Block::Rows("EZ IMAGE", EZ_OPTS), Block::Rows("GENERAL", GENERAL)],
+    ]
+}
+
+fn block_rows(b: Block) -> usize {
+    match b {
+        Block::Rows(_, rows) => rows.len(),
+        Block::Places => monitors().len().max(1),
+    }
 }
 
 fn get(k: Key) -> bool {
@@ -156,7 +180,34 @@ fn toggle(k: Key) {
 #[derive(Clone, Copy, PartialEq)]
 enum Hot {
     Row(Key),
+    /// a screen's taskbar placement: (monitor, k), k = 0 off, 1..=4 left/top/right/bottom
+    Place(usize, usize),
     Close,
+}
+
+const PLACES: [&str; 5] = ["Off", "Left", "Top", "Right", "Bottom"];
+
+/// The connected screens, left to right: (monitor index, its rect, main or not).
+fn screens() -> Vec<(usize, R, bool)> {
+    let mut v: Vec<(usize, R, bool)> = monitors().iter().enumerate().map(|(i, m)| (i, m.full, m.primary)).collect();
+    v.sort_by_key(|x| (x.1.l, x.1.t));
+    v
+}
+
+/// Where each screen's bar is, as a PLACES index.
+fn placement(mon: usize) -> usize {
+    use crate::taskbar::Edge;
+    let st = crate::taskbar::menu_state();
+    if !st.enabled {
+        return 0;
+    }
+    match st.bars.get(mon).copied().flatten() {
+        Some(Edge::Left) => 1,
+        Some(Edge::Top) => 2,
+        Some(Edge::Right) => 3,
+        Some(Edge::Bottom) => 4,
+        None => 0,
+    }
 }
 
 struct Set {
@@ -170,6 +221,7 @@ struct Set {
     last: Option<Hot>,
     hov: [f32; 5],
     sw: Vec<(Key, f32)>, // each switch's knob position, gliding to its state
+    seg: Vec<(usize, f32)>, // each screen's placement highlight, gliding to its choice
     t: f64,
     drag: Option<(i32, i32)>, // header drag: pointer offset from the window's corner
     f_big: isize,
@@ -201,9 +253,9 @@ pub fn init(inst: HINSTANCE) {
 }
 
 fn height_dip() -> f64 {
-    let rows: usize = sections().iter().map(|s| s.1.len()).sum();
-    let secs = sections().len() as f64;
-    76.0 + MASTER_H + SEC_GAP + secs * (26.0 + SEC_GAP) + rows as f64 * ROW_H + 30.0
+    let col = |c: &Vec<Block>| c.iter().map(|b| 26.0 + block_rows(*b) as f64 * ROW_H + SEC_GAP).sum::<f64>();
+    let tallest = columns().iter().map(col).fold(0.0, f64::max);
+    76.0 + MASTER_H + SEC_GAP + tallest + 30.0
 }
 
 /// Open the settings (or bring them to the front if they are open).
@@ -246,6 +298,7 @@ pub fn open() {
                 last: None,
                 hov: [0.0; 5],
                 sw,
+                seg: screens().iter().map(|x| (x.0, placement(x.0) as f32)).collect(),
                 t: 0.0,
                 drag: None,
                 f_big: make_font(px(22.0), 700),
@@ -351,32 +404,97 @@ unsafe fn paint(p: &mut Set) {
         p.hits.push((r, Hot::Row(Key::Off)));
         y = r.b + d(SEC_GAP);
     }
-    for (label, rows) in sections() {
-        text(dc, p.f_label, label, R { l: pad + d(4.0), t: y, r: p.w - pad, b: y + d(22.0) }, DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        y += d(26.0);
-        let card = R { l: pad, t: y, r: p.w - pad, b: y + d(ROW_H) * rows.len() as i32 };
-        cv.rrect(card, 10.0 * s, CARD, 1.0);
-        for (ri, row) in rows.iter().enumerate() {
-            let r = R { l: pad, t: y, r: p.w - pad, b: y + d(ROW_H) };
-            if ri > 0 {
-                cv.fill(R { l: r.l + d(14.0), t: r.t, r: r.r - d(14.0), b: r.t + 1 }, c(56, 56, 56));
+    // two columns of sections under the AWM card
+    let top = y;
+    let mut bottom = y;
+    for (ci, col) in columns().iter().enumerate() {
+        let cl = pad + ci as i32 * (d(COL_W) + pad);
+        let cr = cl + d(COL_W);
+        let mut y = top;
+        for block in col {
+            match *block {
+                Block::Rows(label, rows) => {
+                    text(dc, p.f_label, label, R { l: cl + d(4.0), t: y, r: cr, b: y + d(22.0) }, DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    y += d(26.0);
+                    let card = R { l: cl, t: y, r: cr, b: y + d(ROW_H) * rows.len() as i32 };
+                    cv.rrect(card, 10.0 * s, CARD, 1.0);
+                    for (ri, row) in rows.iter().enumerate() {
+                        let r = R { l: cl, t: y, r: cr, b: y + d(ROW_H) };
+                        if ri > 0 {
+                            cv.fill(R { l: r.l + d(14.0), t: r.t, r: r.r - d(14.0), b: r.t + 1 }, c(56, 56, 56));
+                        }
+                        let on = get(row.key);
+                        // options that only matter with the taskbar on fade back while it is off
+                        // and everything does while AWM itself is off
+                        let fade = if !awm_on || (row.needs_taskbar && !tb_on) { 0.45 } else { 1.0 };
+                        let tcol = mix(BG, TEXT, fade);
+                        let dcol = mix(BG, DIM, fade);
+                        let sw_w = d(36.0);
+                        let tr = r.r - d(14.0) - sw_w - d(12.0);
+                        text(dc, p.f_med, row.title, R { l: r.l + d(14.0), t: r.t + d(5.0), r: tr, b: r.t + d(24.0) }, tcol, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        text(dc, p.f_small, row.desc, R { l: r.l + d(14.0), t: r.t + d(25.0), r: tr, b: r.b - d(4.0) }, dcol, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        busy |= switch(&mut p.sw, &cv, row.key, on, r, sw_w, d(19.0), fade, k(55.0), s);
+                        p.hits.push((r, Hot::Row(row.key)));
+                        y += d(ROW_H);
+                    }
+                }
+                Block::Places => {
+                    // where each screen's taskbar is; "Off" on every screen gives the Windows
+                    // taskbar back, and picking an edge brings an AWM one back
+                    let fade = if awm_on { 1.0 } else { 0.45 };
+                    text(dc, p.f_label, "WHERE THE TASKBARS ARE", R { l: cl + d(4.0), t: y, r: cr, b: y + d(22.0) }, DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+                    y += d(26.0);
+                    let list = screens();
+                    let card = R { l: cl, t: y, r: cr, b: y + d(ROW_H) * list.len().max(1) as i32 };
+                    cv.rrect(card, 10.0 * s, CARD, 1.0);
+                    for (si, (mon, full, main)) in list.iter().enumerate() {
+                        let r = R { l: cl, t: y, r: cr, b: y + d(ROW_H) };
+                        if si > 0 {
+                            cv.fill(R { l: r.l + d(14.0), t: r.t, r: r.r - d(14.0), b: r.t + 1 }, c(56, 56, 56));
+                        }
+                        let seg_w = d(44.0);
+                        let sl = r.r - d(12.0) - seg_w * 5;
+                        let title = if *main { format!("Screen {} (main)", si + 1) } else { format!("Screen {}", si + 1) };
+                        text(dc, p.f_med, &title, R { l: r.l + d(14.0), t: r.t + d(5.0), r: sl - d(8.0), b: r.t + d(24.0) }, mix(BG, TEXT, fade), DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        let size = format!("{} \u{00D7} {}", full.w(), full.h());
+                        text(dc, p.f_small, &size, R { l: r.l + d(14.0), t: r.t + d(25.0), r: sl - d(8.0), b: r.b - d(4.0) }, mix(BG, DIM, fade), DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
+                        // the choices, and a highlight that glides to the chosen one
+                        let cur = placement(*mon) as f32;
+                        let pos = match p.seg.iter_mut().find(|x| x.0 == *mon) {
+                            Some(x) => {
+                                x.1 += (cur - x.1) * k(55.0);
+                                if (cur - x.1).abs() < 0.01 {
+                                    x.1 = cur;
+                                } else {
+                                    busy = true;
+                                }
+                                x.1
+                            }
+                            None => {
+                                p.seg.push((*mon, cur));
+                                cur
+                            }
+                        };
+                        let (st, sb) = (r.t + d(10.0), r.b - d(10.0));
+                        cv.rrect(R { l: sl, t: st, r: sl + seg_w * 5, b: sb }, (sb - st) as f32 / 2.0, mix(BG, c(34, 34, 34), fade), 1.0);
+                        let hl = sl as f32 + pos * seg_w as f32;
+                        cv.rrect(R { l: (hl + 2.0 * s).round() as i32, t: st + d(2.0), r: (hl + seg_w as f32 - 2.0 * s).round() as i32, b: sb - d(2.0) }, (sb - st) as f32 / 2.0 - 2.0 * s, mix(BG, ON, fade), 1.0);
+                        for (i, name) in PLACES.iter().enumerate() {
+                            let sr = R { l: sl + seg_w * i as i32, t: st, r: sl + seg_w * (i as i32 + 1), b: sb };
+                            let near = 1.0 - (pos - i as f32).abs().min(1.0);
+                            let col = mix(mix(BG, TEXT, fade), c(30, 30, 30), near);
+                            text(dc, p.f_small, name, sr, col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                            p.hits.push((sr, Hot::Place(*mon, i)));
+                        }
+                        y += d(ROW_H);
+                    }
+                }
             }
-            let on = get(row.key);
-            // options that only matter with the taskbar on fade back while it is off
-            // and everything does while AWM itself is off
-            let fade = if !awm_on || (row.needs_taskbar && !tb_on) { 0.45 } else { 1.0 };
-            let tcol = mix(BG, TEXT, fade);
-            let dcol = mix(BG, DIM, fade);
-            let sw_w = d(36.0);
-            let tr = r.r - d(14.0) - sw_w - d(12.0);
-            text(dc, p.f_med, row.title, R { l: r.l + d(14.0), t: r.t + d(5.0), r: tr, b: r.t + d(24.0) }, tcol, DT_LEFT | DT_BOTTOM | DT_SINGLELINE | DT_END_ELLIPSIS);
-            text(dc, p.f_small, row.desc, R { l: r.l + d(14.0), t: r.t + d(25.0), r: tr, b: r.b - d(4.0) }, dcol, DT_LEFT | DT_TOP | DT_SINGLELINE | DT_END_ELLIPSIS);
-            busy |= switch(&mut p.sw, &cv, row.key, on, r, sw_w, d(19.0), fade, k(55.0), s);
-            p.hits.push((r, Hot::Row(row.key)));
-            y += d(ROW_H);
+            y += d(SEC_GAP);
         }
-        y += d(SEC_GAP);
+        bottom = bottom.max(y);
     }
+    let y = bottom;
     text(dc, p.f_small, "Changes apply straight away and are saved.", R { l: pad, t: y, r: p.w - pad, b: y + d(22.0) }, c(110, 110, 110), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
 
     // the gliding hover highlight
@@ -503,6 +621,12 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 Some(Hot::Close) => crate::popfx::dismiss(hwnd),
                 Some(Hot::Row(k)) => {
                     toggle(k);
+                    redraw();
+                }
+                Some(Hot::Place(mon, k)) => {
+                    if !crate::util::awm_off() {
+                        crate::taskbar::place_bar(mon, k);
+                    }
                     redraw();
                 }
                 None => {

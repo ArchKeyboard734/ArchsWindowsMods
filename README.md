@@ -19,11 +19,11 @@ One small program. No installer, no runtime, nothing to set up.
 
 ## What's in it
 
-| | |
+| Module | What it does |
 |---|---|
 | **🧭 Taskbar** | A bar on any edge of every monitor, in place of the Windows one. Pinned and open apps, live previews, download progress, attention flashes, tray icons, media, network, volume and a big clock. |
 | **🚀 Start** | The Windows key opens AWM's own Start: search, pinned apps, Store apps, and your Steam and Epic games. |
-| **🪟 Flick windows** | Grab a window by its title bar and flick it to another monitor (it goes fullscreen there), up for fullscreen, down to minimise. |
+| **👋 Flick windows** | Grab a window by its title bar and flick it to another monitor (it goes fullscreen there), up for fullscreen, down to minimise. |
 | **✂️ EZ Image** | Snip a window or an area, keep everything you copy in a gallery, and edit with crop, pen, shapes, pixelate and rotate. |
 
 Everything moves smoothly: popups, menus and buttons slide and fade in and out, nothing just pops.

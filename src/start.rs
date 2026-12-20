@@ -1561,13 +1561,24 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                         }
                     });
                 }
-                // with text in the box, Left/Right and Home/End move the text cursor
-                // (Ctrl+Home/End still jump through the list)
-                0x25 | 0x27 if has_text => {
+                // with text in the box: Left/Right pick results in a grid of them (with Shift or Ctrl
+                // they still move the text cursor; in a one-column list they always do), Home/End
+                // move the text cursor (Ctrl+Home/End still jump through the list)
+                0x25 | 0x27 if has_text && (ctrl || shift || with_st(|p| p.cols <= 1).unwrap_or(true)) => {
                     with_st(|p| move_caret(p, vk, ctrl, shift));
                 }
                 0x24 | 0x23 if has_text && !ctrl => {
                     with_st(|p| move_caret(p, vk, false, shift));
+                }
+                // Tab / Shift+Tab: the next or previous result, in any view
+                0x09 => {
+                    with_st(|p| {
+                        let last = p.results.len().saturating_sub(1);
+                        p.hover = None;
+                        p.sel = if shift { p.sel.saturating_sub(1) } else { (p.sel + 1).min(last) };
+                        p.cur = Some(A::App(p.sel));
+                        p.follow_sel = true;
+                    });
                 }
                 0x28 | 0x26 | 0x22 | 0x21 | 0x24 | 0x23 | 0x25 | 0x27 => {
                     with_st(|p| {

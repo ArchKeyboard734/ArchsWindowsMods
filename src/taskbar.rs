@@ -2511,9 +2511,9 @@ unsafe extern "system" fn timer_cb(_h: HWND, _m: u32, _id: usize, _t: u32) {
     keep_on_top();
 }
 
-/// The shell only tells us when a fullscreen app comes and goes; if that "gone" message is
-/// missed a bar stays buried under other windows. So every tick: a bar that has lost its
-/// topmost flag gets it back unless a fullscreen window really is on its monitor.
+/// The shell only tells us when a fullscreen app comes and goes, and it misses some (coming
+/// back to a borderless game from the other screen, say). So every tick, both ways: a bar goes
+/// behind a fullscreen window in front on its monitor, and back on top once there is none.
 unsafe fn keep_on_top() {
     let mons = monitors();
     let fg = GetForegroundWindow();
@@ -2529,15 +2529,14 @@ unsafe fn keep_on_top() {
         Err(_) => Vec::new(),
     });
     for (hw, mi) in hwnds {
-        if GetWindowLongW(hw, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
-            continue;
-        }
+        let topmost = GetWindowLongW(hw, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
         let full = fg_ok
             && mons.get(mi).map_or(false, |m| {
                 fg_r.left <= m.full.l && fg_r.top <= m.full.t && fg_r.right >= m.full.r && fg_r.bottom >= m.full.b
             });
-        if !full {
-            let _ = SetWindowPos(hw, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if full == topmost {
+            let after = if full { HWND_BOTTOM } else { HWND_TOPMOST };
+            let _ = SetWindowPos(hw, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
     }
 }
@@ -2586,6 +2585,8 @@ unsafe extern "system" fn fg_cb(_h: HWND, _m: u32, _id: usize, _t: u32) {
         Err(_) => false,
     });
     if changed {
+        // a fullscreen app may have come to the front (or gone): the bars follow at once
+        keep_on_top();
         redraw_all();
     }
 }

@@ -330,6 +330,8 @@ fn search(q: &str) -> Vec<usize> {
     let spaced = format!(" {q}");
     let first = q.chars().next().unwrap_or(' ');
     let qlen = q.chars().count();
+    let qc: Vec<char> = q.chars().collect();
+    let allow = typo_allowance(qlen);
     let mut hits: Vec<(u8, usize)> = Vec::new();
     for (i, a) in apps.iter().enumerate() {
         let score = if a.lname.starts_with(&q) {
@@ -346,6 +348,8 @@ fn search(q: &str) -> Vec<usize> {
             q.chars().all(|ch| it.any(|x| x == ch))
         } {
             4
+        } else if let Some(d) = typo_match(&qc, &a.lname, allow) {
+            5 + d as u8 // a slip or two ("spotofy", "sptoify", "chrme"): after every exact match, fewest slips first
         } else {
             continue;
         };
@@ -353,6 +357,61 @@ fn search(q: &str) -> Vec<usize> {
     }
     hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| apps[a.1].lname.cmp(&apps[b.1].lname)));
     hits.into_iter().map(|(_, i)| i).collect()
+}
+
+/// How many typing slips a query of `n` letters may have and still find an app (short queries
+/// none: almost everything would match).
+fn typo_allowance(n: usize) -> usize {
+    match n {
+        0..=3 => 0,
+        4..=6 => 1,
+        7..=10 => 2,
+        _ => 3,
+    }
+}
+
+/// The fewest slips (a letter missing, extra or wrong, or two neighbours swapped) between the
+/// query and the start of the name or of one of its words, if within `allow`.
+fn typo_match(q: &[char], name: &str, allow: usize) -> Option<usize> {
+    if allow == 0 {
+        return None;
+    }
+    let t: Vec<char> = name.chars().collect();
+    let mut best = usize::MAX;
+    for st in 0..t.len() {
+        if st > 0 && !matches!(t[st - 1], ' ' | '-' | '_' | '(' | '.' | ':') {
+            continue;
+        }
+        let end = (st + q.len() + allow).min(t.len());
+        best = best.min(prefix_dist(q, &t[st..end]));
+        if best == 1 {
+            break; // can't do better without being an exact match, which is caught earlier
+        }
+    }
+    (best <= allow).then_some(best)
+}
+
+/// Edit distance (with swaps of neighbouring letters) from `q` to the closest start of `t`.
+fn prefix_dist(q: &[char], t: &[char]) -> usize {
+    let m = t.len();
+    let mut pp = vec![0usize; m + 1]; // row i-2
+    let mut p: Vec<usize> = (0..=m).collect(); // row i-1
+    let mut c = vec![0usize; m + 1]; // row i
+    for i in 1..=q.len() {
+        c[0] = i;
+        for j in 1..=m {
+            let cost = usize::from(q[i - 1] != t[j - 1]);
+            let mut v = (p[j] + 1).min(c[j - 1] + 1).min(p[j - 1] + cost);
+            if i > 1 && j > 1 && q[i - 1] == t[j - 2] && q[i - 2] == t[j - 1] {
+                v = v.min(pp[j - 2] + 1);
+            }
+            c[j] = v;
+        }
+        std::mem::swap(&mut pp, &mut p);
+        std::mem::swap(&mut p, &mut c);
+    }
+    // p is the last row: the distance from q to each start t[..j]; the closest one counts
+    p.into_iter().min().unwrap_or(usize::MAX)
 }
 
 fn wide(s: &str) -> Vec<u16> {

@@ -106,7 +106,7 @@ unsafe fn toolbars() -> Vec<Toolbar> {
     out
 }
 
-unsafe fn exe_name(hwnd: HWND) -> (u32, String, String) {
+pub(crate) unsafe fn exe_name(hwnd: HWND) -> (u32, String, String) {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return (pid, String::new(), String::new()) };

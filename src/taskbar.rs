@@ -2412,7 +2412,7 @@ unsafe extern "system" fn enum_cb(hwnd: HWND, lp: LPARAM) -> BOOL {
     TRUE
 }
 
-unsafe fn is_task_window(hwnd: HWND) -> bool {
+pub(crate) unsafe fn is_task_window(hwnd: HWND) -> bool {
     if !IsWindowVisible(hwnd).as_bool() {
         return false;
     }
@@ -4486,7 +4486,7 @@ unsafe fn drag_end(hwnd: HWND) {
 
 /// Bring a window to the front even though AWM isn't the foreground app (during a drag the
 /// app the file comes from is).
-unsafe fn bring_forward(h: isize) {
+pub(crate) unsafe fn bring_forward(h: isize) {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     let w = HWND(h as *mut c_void);
     if IsIconic(w).as_bool() {

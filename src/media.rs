@@ -11,8 +11,12 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session, GlobalSystemMediaTransportControlsSessionManager as Manager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
+use windows::Media::MediaPlaybackAutoRepeatMode as RepeatMode;
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
+use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+use windows::core::BOOL;
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
 
@@ -29,6 +33,14 @@ pub struct Snap {
     pub app: String,
     pub can_prev: bool,
     pub can_next: bool,
+    /// the player lets shuffle / repeat be switched from outside (Spotify does)
+    pub can_shuffle: bool,
+    pub can_repeat: bool,
+    pub shuffle: bool,
+    /// 0 off, 1 the current track, 2 the whole list
+    pub repeat: u8,
+    /// the player's app id as Windows gives it ("Spotify.exe", or a Store app's id)
+    pub app_id: String,
     /// changes whenever a new cover arrives
     pub cover_ver: u32,
 }
@@ -46,12 +58,44 @@ pub enum Cmd {
     Next,
     Prev,
     Seek(f64), // seconds
+    Shuffle(bool),
+    Repeat(u8), // 0 off, 1 track, 2 list
 }
 
 const COVER: i32 = 96;
+/// After a play/pause, shuffle or repeat click, the shown state keeps the user's choice this
+/// long, even if a poll still reads the player's old state (it takes the player a moment to
+/// switch; without this play/pause flickered pause-play-pause).
+const HOLD_MS: f64 = 1500.0;
 
 static STATE: Mutex<Option<Full>> = Mutex::new(None);
 static TX: OnceLock<Mutex<Sender<Cmd>>> = OnceLock::new();
+// (until, value) of the last play/pause, shuffle and repeat click
+static PLAY_HOLD: Mutex<Option<(f64, bool)>> = Mutex::new(None);
+static SHUF_HOLD: Mutex<Option<(f64, bool)>> = Mutex::new(None);
+static REP_HOLD: Mutex<Option<(f64, u8)>> = Mutex::new(None);
+
+/// The value to show: the user's recent choice while it holds, else what the player reports.
+/// The hold ends early once the player agrees.
+fn held<T: Copy + PartialEq>(hold: &Mutex<Option<(f64, T)>>, reported: T) -> T {
+    let Ok(mut g) = hold.lock() else { return reported };
+    match *g {
+        Some((until, v)) if now_ms() < until && v != reported => v,
+        _ => {
+            *g = None;
+            reported
+        }
+    }
+}
+
+/// The next repeat setting, in Spotify's order: off, the whole list, this track, off.
+pub fn next_repeat(r: u8) -> u8 {
+    match r {
+        0 => 2,
+        2 => 1,
+        _ => 0,
+    }
+}
 
 pub fn snap() -> Snap {
     STATE.lock().ok().and_then(|g| g.as_ref().map(|f| f.snap.clone())).unwrap_or_default()
@@ -84,6 +128,9 @@ pub fn send(c: Cmd) {
                 f.pos_s += if f.snap.playing { (now_ms() - f.at_ms) / 1000.0 } else { 0.0 };
                 f.at_ms = now_ms();
                 f.snap.playing = !f.snap.playing;
+                if let Ok(mut h) = PLAY_HOLD.lock() {
+                    *h = Some((now_ms() + HOLD_MS, f.snap.playing));
+                }
             }
         }
     }
@@ -95,9 +142,65 @@ pub fn send(c: Cmd) {
             }
         }
     }
+    // shuffle / repeat show the new state at once (and keep it while the player catches up)
+    if let Cmd::Shuffle(on) = c {
+        if let Ok(mut h) = SHUF_HOLD.lock() {
+            *h = Some((now_ms() + HOLD_MS, on));
+        }
+        if let Ok(mut g) = STATE.lock() {
+            if let Some(f) = g.as_mut() {
+                f.snap.shuffle = on;
+            }
+        }
+    }
+    if let Cmd::Repeat(r) = c {
+        if let Ok(mut h) = REP_HOLD.lock() {
+            *h = Some((now_ms() + HOLD_MS, r));
+        }
+        if let Ok(mut g) = STATE.lock() {
+            if let Some(f) = g.as_mut() {
+                f.snap.repeat = r;
+            }
+        }
+    }
     if let Some(tx) = TX.get() {
         if let Ok(tx) = tx.lock() {
             let _ = tx.send(c);
+        }
+    }
+}
+
+/// Bring the player to the front (a click on its cover or title): its window, restored if it
+/// is minimised. With no window (Spotify closed to its tray icon) Windows is asked to open it.
+pub fn open_player() {
+    let id = snap().app_id;
+    if id.is_empty() {
+        return;
+    }
+    // the program: "Spotify.exe" as is; a Store app or a short id ("Chrome") by its name
+    let last = id.rsplit('\\').next().unwrap_or(&id).to_ascii_lowercase();
+    let exe = if last.ends_with(".exe") { last } else { app_label(&id).to_ascii_lowercase() + ".exe" };
+    struct Find {
+        exe: String,
+        found: isize,
+    }
+    unsafe extern "system" fn each(h: HWND, lp: LPARAM) -> BOOL {
+        let f = &mut *(lp.0 as *mut Find);
+        if crate::taskbar::is_task_window(h) && crate::traymirror::exe_name(h).1 == f.exe {
+            f.found = h.0 as isize;
+            return BOOL(0); // found: stop
+        }
+        BOOL(1)
+    }
+    let mut f = Find { exe, found: 0 };
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut f as *mut _ as isize));
+        if f.found != 0 {
+            crate::taskbar::bring_forward(f.found);
+        } else if f.exe == "spotify.exe" {
+            crate::sysinfo::open_uri("spotify:");
+        } else if id.contains('!') {
+            crate::sysinfo::open_uri(&format!("shell:AppsFolder\\{id}"));
         }
     }
 }
@@ -156,6 +259,14 @@ pub fn start() {
                         Cmd::Next => s.TrySkipNextAsync().and_then(|o| o.join()),
                         Cmd::Prev => s.TrySkipPreviousAsync().and_then(|o| o.join()),
                         Cmd::Seek(sec) => s.TryChangePlaybackPositionAsync((sec * 1e7) as i64).and_then(|o| o.join()),
+                        Cmd::Shuffle(on) => s.TryChangeShuffleActiveAsync(on).and_then(|o| o.join()),
+                        Cmd::Repeat(r) => s
+                            .TryChangeAutoRepeatModeAsync(match r {
+                                1 => RepeatMode::Track,
+                                2 => RepeatMode::List,
+                                _ => RepeatMode::None,
+                            })
+                            .and_then(|o| o.join()),
                     };
                     if let Err(e) = r {
                         log(&format!("media: command failed: {e}"));
@@ -185,7 +296,17 @@ unsafe fn poll(mgr: &Manager, key: &mut String, cover_tries: &mut u32, ver: &mut
     let ctl = pb.as_ref().and_then(|p| p.Controls().ok());
     let can_next = ctl.as_ref().and_then(|c| c.IsNextEnabled().ok()).unwrap_or(false);
     let can_prev = ctl.as_ref().and_then(|c| c.IsPreviousEnabled().ok()).unwrap_or(false);
+    let can_shuffle = ctl.as_ref().and_then(|c| c.IsShuffleEnabled().ok()).unwrap_or(false);
+    let can_repeat = ctl.as_ref().and_then(|c| c.IsRepeatEnabled().ok()).unwrap_or(false);
+    let shuffle = pb.as_ref().and_then(|p| p.IsShuffleActive().ok()).and_then(|r| r.Value().ok()).unwrap_or(false);
+    let repeat = match pb.as_ref().and_then(|p| p.AutoRepeatMode().ok()).and_then(|r| r.Value().ok()) {
+        Some(RepeatMode::Track) => 1,
+        Some(RepeatMode::List) => 2,
+        _ => 0,
+    };
+    let (shuffle, repeat) = (held(&SHUF_HOLD, shuffle), held(&REP_HOLD, repeat));
     let (pos, end) = timeline(&s, playing);
+    let playing = held(&PLAY_HOLD, playing);
 
     let k = format!("{app}|{title}|{artist}");
     let new_track = k != *key;
@@ -210,7 +331,21 @@ unsafe fn poll(mgr: &Manager, key: &mut String, cover_tries: &mut u32, ver: &mut
             *ver = ver.wrapping_add(1);
         }
         *g = Some(Full {
-            snap: Snap { active: true, playing, title, artist, app: app_label(&app), can_prev, can_next, cover_ver: *ver },
+            snap: Snap {
+                active: true,
+                playing,
+                title,
+                artist,
+                app: app_label(&app),
+                can_prev,
+                can_next,
+                can_shuffle,
+                can_repeat,
+                shuffle,
+                repeat,
+                app_id: app.clone(),
+                cover_ver: *ver,
+            },
             cover,
             pos_s: pos,
             end_s: end,
@@ -346,14 +481,24 @@ pub fn draw_cover(cv: &Canvas, cover: &[u32], ver: u32, x: i32, y: i32, t: i32, 
 
 /// Play triangle centred on (cx, cy), `s` = overall size.
 pub fn glyph_play(cv: &Canvas, cx: f32, cy: f32, s: f32, col: Col) {
+    glyph_play_a(cv, cx, cy, s, col, 1.0);
+}
+
+/// The play triangle at opacity `a` (for cross-fading with pause).
+pub fn glyph_play_a(cv: &Canvas, cx: f32, cy: f32, s: f32, col: Col, a: f32) {
     let h = s * 0.42;
-    cv.poly(&[(cx - h * 0.62, cy - h), (cx + h * 0.95, cy), (cx - h * 0.62, cy + h)], col, 1.0);
+    cv.poly(&[(cx - h * 0.62, cy - h), (cx + h * 0.95, cy), (cx - h * 0.62, cy + h)], col, a);
 }
 
 pub fn glyph_pause(cv: &Canvas, cx: f32, cy: f32, s: f32, col: Col) {
+    glyph_pause_a(cv, cx, cy, s, col, 1.0);
+}
+
+/// The pause bars at opacity `a`.
+pub fn glyph_pause_a(cv: &Canvas, cx: f32, cy: f32, s: f32, col: Col, a: f32) {
     let (bw, bh, gap) = (s * 0.2, s * 0.78, s * 0.14);
     for l in [cx - gap / 2.0 - bw, cx + gap / 2.0] {
-        cv.rrect(R { l: l.round() as i32, t: (cy - bh / 2.0).round() as i32, r: (l + bw).round() as i32, b: (cy + bh / 2.0).round() as i32 }, s * 0.05, col, 1.0);
+        cv.rrect(R { l: l.round() as i32, t: (cy - bh / 2.0).round() as i32, r: (l + bw).round() as i32, b: (cy + bh / 2.0).round() as i32 }, s * 0.05, col, a);
     }
 }
 
@@ -366,6 +511,44 @@ pub fn glyph_skip(cv: &Canvas, cx: f32, cy: f32, s: f32, dir: f32, col: Col) {
     let bw = s * 0.13;
     let bl = if dir > 0.0 { tip } else { tip - bw };
     cv.rrect(R { l: bl.round() as i32, t: (cy - h).round() as i32, r: (bl + bw).round() as i32, b: (cy + h).round() as i32 }, s * 0.04, col, 1.0);
+}
+
+/// Shuffle: two paths that cross, each ending in an arrowhead on the right.
+pub fn glyph_shuffle(cv: &Canvas, cx: f32, cy: f32, s: f32, col: Col) {
+    let (l, r) = (cx - s * 0.46, cx + s * 0.3);
+    let (t, b) = (cy - s * 0.28, cy + s * 0.28);
+    let w = s * 0.1;
+    let (k0, k1) = (l + s * 0.2, r - s * 0.2);
+    for (y0, y1) in [(b, t), (t, b)] {
+        cv.line(l, y0, k0, y0, w, col, 1.0);
+        cv.line(k0, y0, k1, y1, w, col, 1.0);
+        cv.line(k1, y1, r, y1, w, col, 1.0);
+        let a = s * 0.17;
+        cv.poly(&[(r - a * 0.2, y1 - a), (r + a * 1.05, y1), (r - a * 0.2, y1 + a)], col, 1.0);
+    }
+}
+
+/// Repeat: a loop with an arrowhead where it opens; `one` (0..1) fades in a small 1 inside it
+/// (repeat this track).
+pub fn glyph_repeat(cv: &Canvas, cx: f32, cy: f32, s: f32, one: f32, col: Col) {
+    use std::f32::consts::PI;
+    let rad = s * 0.38;
+    let w = s * 0.1;
+    let gap = 0.95; // radians left open at the top right
+    let open = -PI / 4.0;
+    cv.arc(cx, cy, rad, w, open + PI, PI - gap / 2.0, col, 1.0);
+    // the arrowhead at the upper end of the opening, pointing on round the loop
+    let e = open - gap / 2.0;
+    let (px, py) = (cx + rad * e.cos(), cy + rad * e.sin());
+    let (tx, ty) = (-e.sin(), e.cos()); // direction of travel
+    let (nx, ny) = (e.cos(), e.sin());
+    let a = s * 0.18;
+    cv.poly(&[(px + nx * a, py + ny * a), (px + tx * a * 1.25, py + ty * a * 1.25), (px - nx * a, py - ny * a)], col, 1.0);
+    if one > 0.0 {
+        let h = s * 0.17;
+        cv.line(cx + s * 0.02, cy - h, cx + s * 0.02, cy + h, s * 0.09, col, one);
+        cv.line(cx + s * 0.02, cy - h, cx - s * 0.08, cy - h + s * 0.08, s * 0.08, col, one);
+    }
 }
 
 /// A music note, for when there is no cover.

@@ -21,6 +21,9 @@ const FLY_MS: f64 = 170.0;
 const FLY_BACK_MS: f64 = 140.0;
 const UNFOLD_MS: f64 = 150.0;
 const FOLD_MS: f64 = 110.0;
+/// One animation step never moves on by more than this, however late its timer tick comes: when
+/// the thread is busy (Start drawing its icons) the animation slows down instead of jumping.
+const MAX_STEP_MS: f64 = 34.0;
 /// The animation starts this long after the popup is created (about 2 frames): it is painted
 /// in full first, and only then shown.
 const DELAY_MS: f64 = 0.0;
@@ -39,8 +42,7 @@ enum Mode {
 #[derive(Clone, Copy)]
 struct Anim {
     mode: Mode,
-    t0: f64,
-    s0: f64,       // progress when the current direction started
+    last: f64,     // time of the last step
     s: f64,        // progress now: 0 = tucked away / folded, 1 = fully open
     closing: bool, // running backwards; the window is destroyed at 0
     running: bool,
@@ -216,6 +218,12 @@ fn compose(hwnd: HWND) {
     let key = hwnd.0 as isize;
     // a finished opening animation is no animation: frames then take the plain (fast) path
     let anim = ANIMS.with(|m| m.borrow().get(&key).copied()).filter(|a| !(a.shown && !a.running && !a.closing && a.s >= 1.0));
+    draw(hwnd, anim);
+}
+
+/// Put the last frame on screen as `anim` has it (None: plainly, where the window is).
+fn draw(hwnd: HWND, anim: Option<Anim>) {
+    let key = hwnd.0 as isize;
     FRAMES.with(|f| {
         let f = f.borrow();
         let Some(fr) = f.get(&key) else { return };
@@ -281,7 +289,7 @@ pub fn bloom(hwnd: HWND, at: (i32, i32), origin: (f32, f32)) {
 }
 
 fn begin(hwnd: HWND, mode: Mode) {
-    let a = Anim { mode, t0: 0.0, s0: 0.0, s: 0.0, closing: false, running: true, shown: false, ready: 0.0 };
+    let a = Anim { mode, last: 0.0, s: 0.0, closing: false, running: true, shown: false, ready: 0.0 };
     ANIMS.with(|m| m.borrow_mut().insert(hwnd.0 as isize, a));
     unsafe {
         // a layered window that has never shown anything gets no paint messages: paint it
@@ -303,8 +311,7 @@ pub fn dismiss(hwnd: HWND) {
             Some(a) => {
                 a.closing = true;
                 a.running = true;
-                a.s0 = a.s;
-                a.t0 = now_ms();
+                a.last = now_ms();
                 Some(true)
             }
             None => None,
@@ -352,14 +359,15 @@ fn step(hwnd: HWND) {
             return; // not painted yet, or painted and waiting
         }
         a.shown = true;
-        a.t0 = now;
+        a.last = now;
     }
     let slide = matches!(a.mode, Mode::Slide { .. });
-    let el = (now - a.t0).max(0.0);
+    let dt = (now - a.last).clamp(0.0, MAX_STEP_MS);
+    a.last = now;
     a.s = if a.closing {
-        (a.s0 - el / if slide { FLY_BACK_MS } else { FOLD_MS }).max(0.0)
+        (a.s - dt / if slide { FLY_BACK_MS } else { FOLD_MS }).max(0.0)
     } else {
-        (a.s0 + el / if slide { FLY_MS } else { UNFOLD_MS }).min(1.0)
+        (a.s + dt / if slide { FLY_MS } else { UNFOLD_MS }).min(1.0)
     };
     let done = if a.closing { a.s <= 0.0 } else { a.s >= 1.0 };
     a.running = !done;
@@ -373,7 +381,22 @@ fn step(hwnd: HWND) {
             }
         }
     }
-    compose(hwnd);
+    if done {
+        // the last step puts the popup exactly on its spot, drawn plainly (as every later frame
+        // is). Skipping it would leave the window wherever the step before had put it: part-way
+        // out, half behind the bar.
+        let pos = match a.mode {
+            Mode::Slide { to, .. } => to,
+            Mode::Bloom { at, .. } => at,
+        };
+        FRAMES.with(|f| {
+            if let Some(fr) = f.borrow().get(&key) {
+                ulw(hwnd, &fr.px, fr.w, fr.h, fr.rad, pos, (0, 0, fr.w, fr.h), 255);
+            }
+        });
+        return;
+    }
+    draw(hwnd, Some(a));
 }
 
 /// Antialiased coverage of pixel (x, y) by the rounded rectangle `r` (l, t, r, b) of radius `rad`.

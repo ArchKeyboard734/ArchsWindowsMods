@@ -75,6 +75,12 @@ enum Act {
     MediaPrev,
     MediaToggle,
     MediaNext,
+    /// switch shuffle on or off
+    MediaShuffle,
+    /// step repeat: off, the whole list, this track
+    MediaRepeat,
+    /// the cover and title: bring the player to the front
+    OpenPlayer,
     Seek,
     Tray(isize, u32),
     /// switch to the sound output at this place in the list
@@ -119,6 +125,11 @@ struct Pop {
     seek: Option<R>,  // the media position bar
     seeking: bool,
     seek_v: f32,
+    // shuffle / repeat marks as drawn (0..1): they fade in and out instead of popping
+    shuf_v: f32,
+    rep_v: f32,
+    rep1_v: f32,
+    play_v: f32, // 1 = the pause bars show (playing), 0 = the play triangle
     f_big: isize,
     f_med: isize,
     f_small: isize,
@@ -395,6 +406,10 @@ pub unsafe fn open(kind: Kind, anchor: R, edge: Edge, scale: f64, icons: Vec<Tra
         seek: None,
         seeking: false,
         seek_v: 0.0,
+        shuf_v: -1.0,
+        rep_v: -1.0,
+        rep1_v: -1.0,
+        play_v: -1.0,
         f_big: make_font(px(22.0), 600),
         f_med: make_font(px(15.0), 600),
         f_small: make_font(px(12.0), 400),
@@ -466,6 +481,10 @@ pub unsafe fn open_menu(items: Vec<MenuItem>, at: (i32, i32), scale: f64, cb: Bo
         seek: None,
         seeking: false,
         seek_v: 0.0,
+        shuf_v: -1.0,
+        rep_v: -1.0,
+        rep1_v: -1.0,
+        play_v: -1.0,
         f_big: make_font(px(22.0), 600),
         f_med,
         f_small: make_font(px(12.0), 400),
@@ -560,6 +579,10 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
             text(dc, p.f_med, &title, R { l: tx, t: cov.t + d(4.0), r: p.w - pad, b: cov.t + d(28.0) }, TEXT, flags);
             text(dc, p.f_small, &m.artist, R { l: tx, t: cov.t + d(28.0), r: p.w - pad, b: cov.t + d(48.0) }, DIM, flags);
             text(dc, p.f_small, &m.app, R { l: tx, t: cov.t + d(50.0), r: p.w - pad, b: cov.t + d(70.0) }, c(112, 112, 112), flags);
+            // the cover and title together are one button: it brings the player to the front
+            if m.active && !m.app_id.is_empty() {
+                p.widgets.push(Widget { r: R { l: cov.l - d(6.0), t: cov.t - d(6.0), r: p.w - pad + d(6.0), b: cov.b + d(6.0) }, act: Act::OpenPlayer });
+            }
 
             // position
             let (pos, len) = media::position();
@@ -601,18 +624,74 @@ unsafe fn paint(p: &mut Pop, hdc: HDC) {
                 let (fx, fy) = (cx as f32, ccy as f32);
                 match act {
                     Act::MediaToggle => {
-                        cv.disc(fx, fy, bs as f32 / 2.0, if enabled { ON } else { CARD }, 1.0);
+                        // a rounded square like the other buttons; play and pause cross-fade
+                        cv.rrect(br, d(6.0) as f32, if enabled { ON } else { CARD }, 1.0);
                         let g = if enabled { BG } else { c(90, 90, 90) };
-                        if m.playing {
-                            media::glyph_pause(&cv, fx, fy, 20.0 * s, g);
+                        let t = if m.playing { 1.0 } else { 0.0 };
+                        if p.play_v < 0.0 {
+                            p.play_v = t;
                         } else {
-                            media::glyph_play(&cv, fx + 1.5 * s, fy, 22.0 * s, g);
+                            p.play_v += (t - p.play_v) * k(35.0);
+                            if (t - p.play_v).abs() < 0.01 {
+                                p.play_v = t;
+                            } else {
+                                busy = true;
+                            }
+                        }
+                        let v = p.play_v;
+                        if v > 0.0 {
+                            media::glyph_pause_a(&cv, fx, fy, 20.0 * s * (0.8 + 0.2 * v), g, v);
+                        }
+                        if v < 1.0 {
+                            media::glyph_play_a(&cv, fx + 1.5 * s, fy, 22.0 * s * (1.0 - 0.2 * v), g, 1.0 - v);
                         }
                     }
                     Act::MediaPrev => media::glyph_skip(&cv, fx, fy, 20.0 * s, -1.0, col),
                     _ => media::glyph_skip(&cv, fx, fy, 20.0 * s, 1.0, col),
                 }
                 if enabled {
+                    p.widgets.push(Widget { r: br, act });
+                }
+            }
+
+            // shuffle (far left) and repeat (far right). Off: the plain white glyph; on: a soft
+            // round backing and a dot under it, fading in and out. Grey only when the player
+            // doesn't let them be switched.
+            let can_shuf = m.active && m.can_shuffle;
+            let can_rep = m.active && m.can_repeat;
+            let targets = [
+                (if can_shuf && m.shuffle { 1.0 } else { 0.0 }),
+                (if can_rep && m.repeat != 0 { 1.0 } else { 0.0 }),
+                (if can_rep && m.repeat == 1 { 1.0 } else { 0.0 }),
+            ];
+            for (v, t) in [&mut p.shuf_v, &mut p.rep_v, &mut p.rep1_v].into_iter().zip(targets) {
+                if *v < 0.0 {
+                    *v = t; // first frame: no fade
+                } else {
+                    *v += (t - *v) * k(60.0);
+                    if (t - *v).abs() < 0.01 {
+                        *v = t;
+                    } else {
+                        busy = true;
+                    }
+                }
+            }
+            let sb = d(36.0);
+            for (dx, act, on, can) in [(-124.0, Act::MediaShuffle, p.shuf_v, can_shuf), (124.0, Act::MediaRepeat, p.rep_v, can_rep)] {
+                let cx = mid + d(dx);
+                let br = R { l: cx - sb / 2, t: ccy - sb / 2, r: cx + sb / 2, b: ccy + sb / 2 };
+                let (fx, fy) = (cx as f32, ccy as f32);
+                let col = if can { TEXT } else { c(90, 90, 90) };
+                if on > 0.0 {
+                    cv.rrect(br, d(6.0) as f32, CARD, on);
+                    cv.disc(fx, fy + 12.5 * s, 1.8 * s, ON, on);
+                }
+                let gy = fy - 1.5 * s * on; // nudged up a little while the dot shows
+                match act {
+                    Act::MediaShuffle => media::glyph_shuffle(&cv, fx, gy, 18.0 * s, col),
+                    _ => media::glyph_repeat(&cv, fx, gy, 18.0 * s, p.rep1_v, col),
+                }
+                if can {
                     p.widgets.push(Widget { r: br, act });
                 }
             }
@@ -1325,6 +1404,12 @@ unsafe extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     Act::MediaPrev => media::send(media::Cmd::Prev),
                     Act::MediaToggle => media::send(media::Cmd::Toggle),
                     Act::MediaNext => media::send(media::Cmd::Next),
+                    Act::MediaShuffle => media::send(media::Cmd::Shuffle(!media::snap().shuffle)),
+                    Act::MediaRepeat => media::send(media::Cmd::Repeat(media::next_repeat(media::snap().repeat))),
+                    Act::OpenPlayer => {
+                        dismiss_me(hwnd);
+                        media::open_player();
+                    }
                 }
             }
             let _ = InvalidateRect(Some(hwnd), None, false);

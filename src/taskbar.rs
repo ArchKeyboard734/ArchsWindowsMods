@@ -191,8 +191,53 @@ fn resolve_mon(c: &BarCfg, mons: &[Mon]) -> Option<usize> {
     }
 }
 
-fn parse_pins(s: &str) -> Vec<String> {
-    s.split('|').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect()
+// Steam's windows belong to its CEF helper. Match and launch them by the client
+// in the same installation, including pins saved from those windows by older AWM.
+fn steam_client(exe: &std::path::Path) -> Option<std::path::PathBuf> {
+    if !exe.file_name()?.eq_ignore_ascii_case("steamwebhelper.exe") {
+        return None;
+    }
+    // bin\cef\cef.win64\steamwebhelper.exe (also cef.win7 and cef.win7x64)
+    let cef = exe.parent()?.parent()?;
+    let bin = cef.parent()?;
+    if !cef.file_name()?.eq_ignore_ascii_case("cef") || !bin.file_name()?.eq_ignore_ascii_case("bin") {
+        return None;
+    }
+    let client = bin.parent()?.join("steam.exe");
+    client.is_file().then_some(client)
+}
+
+fn taskbar_exe(path: String) -> String {
+    steam_client(path.as_ref()).map(|p| p.to_string_lossy().into_owned()).unwrap_or(path)
+}
+
+fn taskbar_pins(paths: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut pins: Vec<String> = Vec::new();
+    for path in paths {
+        let exe = taskbar_exe(path);
+        if !pins.iter().any(|p| p.eq_ignore_ascii_case(&exe)) {
+            pins.push(exe);
+        }
+    }
+    pins
+}
+
+#[test]
+fn steam_window_and_old_pin_use_the_client_in_the_same_installation() {
+    let root = std::env::temp_dir().join(format!("AWM Steam test {}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let client = root.join("steam.exe");
+    let helper = root.join(r"bin\cef\cef.win64\SteamWebHelper.exe").to_string_lossy().into_owned();
+    assert_eq!(taskbar_exe(helper.clone()), helper);
+    std::fs::File::create(&client).unwrap();
+    let target = client.to_string_lossy().into_owned();
+    let other = root.join("other.exe").to_string_lossy().into_owned();
+    let window = taskbar_exe(helper.clone());
+    let pins = taskbar_pins([helper, other.clone(), target.clone()]);
+    std::fs::remove_file(client).unwrap();
+    std::fs::remove_dir(root).unwrap();
+    assert_eq!(window, target);
+    assert_eq!(pins, [target, other]);
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -543,11 +588,11 @@ pub fn init(inst: HINSTANCE, cfg: &Cfg) {
                 locked: cfg.tb_locked,
             })
         });
-        let mut pins = parse_pins(&cfg.pins);
+        let mut pins = taskbar_pins(cfg.pins.split('|').map(str::trim).filter(|p| !p.is_empty()).map(str::to_owned));
         if !cfg.pins_imported {
             // first run: start with the apps pinned to the Windows taskbar
             if pins.is_empty() {
-                pins = crate::startup::windows_pins();
+                pins = taskbar_pins(crate::startup::windows_pins());
                 log(&format!("taskbar: copied {} pins from the Windows taskbar", pins.len()));
                 if !pins.is_empty() {
                     save_pins(&pins);
@@ -2718,7 +2763,7 @@ unsafe fn refresh() {
             at = now;
         }
         if path.is_empty() {
-            path = exe_path(hw);
+            path = taskbar_exe(exe_path(hw));
         }
         infos.push(Info { hwnd: h, title: window_title(hw), icon_at: at, minimized: IsIconic(hw).as_bool(), path, new_copy, src });
     }

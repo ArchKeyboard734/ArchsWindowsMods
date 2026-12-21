@@ -1446,11 +1446,45 @@ fn layout(bar: &Bar, sh: &Shared, cell_dip: i32) -> Layout {
 }
 
 /// Index of the pin a window's exe belongs to, if it's pinned.
+fn same_app_path(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if a.starts_with("shell:AppsFolder\\") {
+        return crate::start::packaged_target(b).is_some_and(|target| target.eq_ignore_ascii_case(a));
+    }
+    if b.starts_with("shell:AppsFolder\\") {
+        return crate::start::packaged_target(a).is_some_and(|target| target.eq_ignore_ascii_case(b));
+    }
+    // Both paths must point to the same executable within the same package family.
+    fn package_parts(path: &str) -> Option<(String, String)> {
+        let lower = path.replace('/', "\\").to_ascii_lowercase();
+        let start = lower.find("\\windowsapps\\")? + "\\windowsapps\\".len();
+        let (folder, suffix) = lower[start..].split_once('\\')?;
+        let (name, rest) = folder.split_once('_')?;
+        if !rest.contains("__") { return None; }
+        Some((format!("{}_{}", name, rest.rsplit('_').next()?), suffix.to_string()))
+    }
+    match (package_parts(a), package_parts(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+#[test]
+fn package_updates_keep_the_same_pin_without_merging_other_apps() {
+    let old = r"C:\Program Files\WindowsApps\Claude_19.1.0.0_x64__publisher\app\claude.exe";
+    let updated = r"C:\Program Files\WindowsApps\Claude_20.2.0.0_x64__publisher\app\claude.exe";
+    assert!(same_app_path(old, updated));
+    assert!(!same_app_path(old, &updated.replace("claude.exe", "other.exe")));
+    assert!(!same_app_path(old, &updated.replace("publisher", "other")));
+}
+
 fn pin_of(sh: &Shared, path: &str) -> Option<usize> {
     if path.is_empty() {
         return None;
     }
-    sh.pins.iter().position(|p| p.eq_ignore_ascii_case(path))
+    sh.pins.iter().position(|p| same_app_path(p, path))
 }
 
 /// What the app area shows, in order: Start, the pinned apps (running ones take their pin's slot),
@@ -1486,7 +1520,8 @@ fn pin_assign(sh: &Shared) -> Vec<Option<isize>> {
     sh.pins
         .iter()
         .map(|p| {
-            let w = sh.entries.iter().find(|e| !used.contains(&e.hwnd) && e.path.eq_ignore_ascii_case(p)).map(|e| e.hwnd);
+            let w = sh.entries.iter().find(|e| !used.contains(&e.hwnd) && (same_app_path(&e.path, p)
+                || p.strip_prefix("shell:AppsFolder\\").is_some_and(|id| unsafe { window_aumid(HWND(e.hwnd as *mut c_void)) }.is_some_and(|a| a.eq_ignore_ascii_case(id))))).map(|e| e.hwnd);
             if let Some(h) = w {
                 used.push(h);
             }
@@ -1772,8 +1807,9 @@ fn animate(bar: &mut Bar, sh: &Shared, lay: &Layout) -> bool {
     LAUNCHING.with(|l| {
         l.borrow_mut().retain(|x| {
             let fresh = |e: &&Entry| !x.known.contains(&e.hwnd) && !taken.contains(&e.hwnd);
-            let own = sh.entries.iter().filter(fresh).find(|e| !x.exe.is_empty() && e.path.eq_ignore_ascii_case(&x.exe));
-            let hit = own.or_else(|| sh.entries.iter().filter(fresh).find(|e| unsafe { started_after(e.hwnd, x.ft) }));
+            let own = sh.entries.iter().filter(fresh).find(|e| !x.exe.is_empty() && (same_app_path(&e.path, &x.exe)
+                || x.exe.strip_prefix("shell:AppsFolder\\").is_some_and(|id| unsafe { window_aumid(HWND(e.hwnd as *mut c_void)) }.is_some_and(|a| a.eq_ignore_ascii_case(id)))));
+            let hit = own.or_else(|| x.exe.is_empty().then(|| sh.entries.iter().filter(fresh).find(|e| unsafe { started_after(e.hwnd, x.ft) })).flatten());
             if let Some(e) = hit {
                 opened.push(e.path.clone());
                 taken.push(e.hwnd);
@@ -3052,6 +3088,11 @@ impl Shared {
         if let Some(i) = self.exe_icons.get(exe) {
             return *i;
         }
+        if exe.starts_with("shell:AppsFolder\\") || exe.contains("://") || exe.to_ascii_lowercase().ends_with(".lnk") {
+            let h = crate::start::target_icon(exe);
+            self.exe_icons.insert(exe.to_string(), h);
+            return h;
+        }
         let p: Vec<u16> = exe.encode_utf16().chain(std::iter::once(0)).collect();
         let mut large = HICON::default();
         let n = ExtractIconExW(PCWSTR(p.as_ptr()), 0, Some(&mut large), None, 1);
@@ -3070,6 +3111,7 @@ enum Act {
     Activate(isize),
     WinMenu(isize, Option<usize>, String), // window, its pin index, its exe path
     PinMenu(usize),
+    LaunchMenu(usize),
     Launch(String),
     TrayClick(isize, u32, bool),
     TrayDouble(isize, u32),
@@ -3100,7 +3142,11 @@ fn action_for(bar: &Bar, sh: &Shared, lay: &Layout, h: Hit, right: bool) -> Act 
             Act::WinMenu(w, pin_of(sh, &path), path)
         }
         (Hit::Pin(i), false) => sh.pins.get(i).map(|p| Act::Launch(p.clone())).unwrap_or(Act::None),
-        (Hit::Pin(i), true) => Act::PinMenu(i),
+        (Hit::Pin(i), true) => {
+            let id = sh.pins.get(i).and_then(|p| LAUNCHING.with(|l| l.borrow().iter().find(|x| x.pinned && same_app_path(&x.exe, p)).map(|x| x.id)));
+            id.map(Act::LaunchMenu).unwrap_or(Act::PinMenu(i))
+        }
+        (Hit::Launch(id), true) => Act::LaunchMenu(id),
         (Hit::Tray(i), r) => sh.tray.get(i).map(|t| Act::TrayClick(t.owner, t.uid, r)).unwrap_or(Act::None),
         (Hit::Vpn, r) => sh.tray.iter().find(|t| is_vpn(t)).map(|t| Act::TrayClick(t.owner, t.uid, r)).unwrap_or(Act::None),
         (Hit::Chevron, false) => {
@@ -3195,9 +3241,39 @@ unsafe fn perform(act: Act, hwnd: HWND) {
             }
         }
         Act::Launch(path) => {
-            let p: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-            ShellExecuteW(None, w!("open"), PCWSTR(p.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-            mark_launching(&path);
+            if let Some(target) = path.starts_with("shell:AppsFolder\\").then(|| path.clone()).or_else(|| crate::start::packaged_target(&path)) {
+                launch_store(&target, 0);
+            } else {
+                launch_process(&path, Some(&path), 0);
+            }
+        }
+        Act::LaunchMenu(id) => {
+            let info = LAUNCHING.with(|l| l.borrow().iter().find(|x| x.id == id).map(|x| (x.exe.clone(), x.pinned, x.process != 0)));
+            if let Some((path, pinned, can_cancel)) = info {
+                let mut items = Vec::new();
+                if !path.is_empty() {
+                    items.push(MenuItem::new(1, if pinned { "Unpin from taskbar" } else { "Pin to taskbar" }));
+                }
+                if can_cancel {
+                    items.push(MenuItem::new(2, "Cancel startup").danger());
+                }
+                if !items.is_empty() {
+                    show_menu(hwnd, items, Box::new(move |cmd| unsafe {
+                        match cmd {
+                            1 => {
+                                toggle_pin(&path);
+                                let is_pinned = is_pinned(&path);
+                                LAUNCHING.with(|l| {
+                                    if let Some(x) = l.borrow_mut().iter_mut().find(|x| x.id == id) { x.pinned = is_pinned; }
+                                });
+                                redraw_all();
+                            }
+                            2 => cancel_launch(id),
+                            _ => {}
+                        }
+                    }));
+                }
+            }
         }
         Act::PinMenu(i) => {
             let path = SH.with(|s| s.try_borrow().ok().and_then(|b| b.as_ref().and_then(|sh| sh.pins.get(i).cloned()))).unwrap_or_default();
@@ -4423,10 +4499,95 @@ struct Launch {
     id: usize,
     icon: isize,
     pinned: bool,
+    process: isize,
+}
+
+impl Drop for Launch {
+    fn drop(&mut self) {
+        if self.process != 0 { unsafe { let _ = CloseHandle(HANDLE(self.process as *mut c_void)); } }
+    }
+}
+
+unsafe fn cancel_launch(id: usize) {
+    LAUNCHING.with(|l| {
+        let mut launches = l.borrow_mut();
+        if let Some(i) = launches.iter().position(|x| x.id == id && x.process != 0) {
+            if TerminateProcess(HANDLE(launches[i].process as *mut c_void), 1).is_ok() {
+                launches.remove(i);
+            }
+        }
+    });
+    redraw_all();
+}
+
+#[test]
+fn cancelling_a_launch_stops_the_captured_process() {
+    use std::os::windows::process::CommandExt;
+    let mut child = std::process::Command::new("cmd.exe")
+        .args(["/c", "ping -n 30 127.0.0.1 >nul"])
+        .creation_flags(0x0800_0000)
+        .spawn().unwrap();
+    unsafe {
+        let process = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, false, child.id()).unwrap();
+        LAUNCHING.with(|l| l.borrow_mut().push(Launch {
+            exe: "fixture".into(), t: now_ms(), ft: 0, known: Vec::new(), id: usize::MAX,
+            icon: 0, pinned: false, process: process.0 as isize,
+        }));
+        cancel_launch(usize::MAX);
+    }
+    let status = child.wait().unwrap();
+    assert!(!status.success());
+    assert!(!LAUNCHING.with(|l| l.borrow().iter().any(|x| x.id == usize::MAX)));
+}
+
+/// Open through the shell and retain the newly created process, when the shell provides one.
+pub unsafe fn launch_process(target: &str, exe: Option<&str>, icon: isize) {
+    let file = wz(target);
+    let mut info: SHELLEXECUTEINFOW = zeroed();
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS;
+    info.lpVerb = w!("open");
+    info.lpFile = PCWSTR(file.as_ptr());
+    info.nShow = SW_SHOWNORMAL.0;
+    if ShellExecuteExW(&mut info).is_ok() {
+        let previous = LAUNCH_ID.with(|id| id.get());
+        mark_launching_app(exe, icon);
+        let handle = info.hProcess.0 as isize;
+        if handle != 0 {
+            LAUNCHING.with(|l| {
+                if let Some(x) = l.borrow_mut().iter_mut().find(|x| x.id > previous) { x.process = handle; }
+                else { let _ = CloseHandle(info.hProcess); }
+            });
+        }
+    }
+}
+
+/// Activate a packaged application and retain its process only if it was created by this request.
+pub unsafe fn launch_store(target: &str, icon: isize) {
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
+    let Some(id) = target.strip_prefix("shell:AppsFolder\\") else { return };
+    let ft = GetSystemTimeAsFileTime();
+    let started = (ft.dwHighDateTime as u64) << 32 | ft.dwLowDateTime as u64;
+    let Ok(manager) = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER) else { return };
+    let name = wz(id);
+    let Ok(pid) = manager.ActivateApplication(PCWSTR(name.as_ptr()), PCWSTR::null(), AO_NONE) else { return };
+    let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, false, pid).ok();
+    let handle = handle.and_then(|h| {
+        if process_image(pid).and_then(|(_, time)| time).is_some_and(|time| time >= started) { Some(h) }
+        else { let _ = CloseHandle(h); None }
+    });
+    let previous = LAUNCH_ID.with(|id| id.get());
+    mark_launching_app(Some(target), icon);
+    if let Some(handle) = handle {
+        LAUNCHING.with(|l| {
+            if let Some(x) = l.borrow_mut().iter_mut().find(|x| x.id > previous) { x.process = handle.0 as isize; }
+            else { let _ = CloseHandle(handle); }
+        });
+    }
 }
 
 /// A launch that shows no window of its own by then (crashed, or opened nothing) is dropped.
-const LAUNCH_GIVE_UP_MS: f64 = 15_000.0;
+const LAUNCH_GIVE_UP_MS: f64 = 120_000.0;
 
 /// `exe` was just started: its pinned icon (or, unpinned, a temporary icon at the end of the
 /// list) shows a loading dot until a new window of it appears.
@@ -4441,7 +4602,7 @@ pub fn mark_launching_app(exe: Option<&str>, icon: isize) {
     let info = SH.with(|s| {
         s.try_borrow_mut().ok().and_then(|mut b| {
             b.as_mut().map(|sh| {
-                let running = !exe.is_empty() && sh.entries.iter().any(|e| e.path.eq_ignore_ascii_case(exe));
+                let running = !exe.is_empty() && sh.entries.iter().any(|e| same_app_path(&e.path, exe));
                 // on its pin only while nothing of it runs; otherwise the new window gets its own icon
                 let pinned = !exe.is_empty() && pin_of(sh, exe).is_some() && !running;
                 let known: Vec<isize> = sh.entries.iter().map(|e| e.hwnd).collect();
@@ -4462,7 +4623,7 @@ pub fn mark_launching_app(exe: Option<&str>, icon: isize) {
         if !exe.is_empty() {
             l.retain(|x| !x.exe.eq_ignore_ascii_case(exe));
         }
-        l.push(Launch { exe: exe.to_string(), t: now_ms(), ft, known, id, icon, pinned });
+        l.push(Launch { exe: exe.to_string(), t: now_ms(), ft, known, id, icon, pinned, process: 0 });
     });
     kick();
 }

@@ -36,7 +36,7 @@ pub const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 pub fn logo_icon(size: i32, off: bool) -> HICON {
     unsafe {
         let inst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
-        let id = PCWSTR(if off { 2 } else { 1 } as *const u16);
+        let id = PCWSTR(if off { 4 } else { 3 } as *const u16);
         match LoadImageW(inst, id, IMAGE_ICON, size, size, LR_DEFAULTCOLOR) {
             Ok(h) => HICON(h.0),
             Err(_) => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),

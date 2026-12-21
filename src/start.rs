@@ -72,6 +72,45 @@ struct App {
 static APPS: Mutex<Vec<App>> = Mutex::new(Vec::new());
 static LAST_SCAN: Mutex<f64> = Mutex::new(-1.0e12);
 
+/// Find the registered AppsFolder target for an executable inside a Windows package.
+/// Package directories contain a version, while the family name is stable across updates.
+pub(crate) fn packaged_target(path: &str) -> Option<String> {
+    let normalized = path.replace('/', "\\");
+    let lower = normalized.to_ascii_lowercase();
+    let marker = "\\windowsapps\\";
+    let start = lower.find(marker)? + marker.len();
+    let folder = normalized[start..].split('\\').next()?;
+    let (name, rest) = folder.split_once('_')?;
+    let publisher = rest.rsplit('_').next()?;
+    if name.is_empty() || publisher.is_empty() || !rest.contains("__") {
+        return None;
+    }
+    let family = format!("{name}_{publisher}!");
+    let apps = APPS.lock().ok()?;
+    let mut matches = apps.iter().filter(|a| {
+        a.store && a.target.strip_prefix("shell:AppsFolder\\")
+            .map(|id| id.to_ascii_lowercase().starts_with(&family.to_ascii_lowercase()))
+            .unwrap_or(false)
+    });
+    let target = matches.next()?.target.clone();
+    matches.next().is_none().then_some(target)
+}
+
+#[test]
+fn packaged_target_survives_app_updates_and_rejects_ambiguous_apps() {
+    let mut apps = APPS.lock().unwrap();
+    let saved = std::mem::take(&mut *apps);
+    add_app(&mut apps, "Example".into(), "shell:AppsFolder\\Example_publisher!App".into(), true, Ico::None, "");
+    drop(apps);
+    let path = r"C:\Program Files\WindowsApps\Example_2.0.0.0_x64__publisher\app\example.exe";
+    assert_eq!(packaged_target(path).as_deref(), Some("shell:AppsFolder\\Example_publisher!App"));
+    let mut apps = APPS.lock().unwrap();
+    add_app(&mut apps, "Other".into(), "shell:AppsFolder\\Example_publisher!Other".into(), true, Ico::None, "");
+    drop(apps);
+    assert!(packaged_target(path).is_none());
+    *APPS.lock().unwrap() = saved;
+}
+
 fn add_app(list: &mut Vec<App>, name: String, target: String, store: bool, icon: Ico, tag: &'static str) {
     let lname = name.to_lowercase();
     if name.is_empty() || lname.contains("uninstall") || list.iter().any(|a| a.lname == lname) {
@@ -1312,17 +1351,11 @@ fn run_hidden(exe: &str, args: &[&str]) {
 }
 
 unsafe fn launch(app: &App) {
-    // its icon shows on the taskbar right away with a loading dot, until its window appears
-    match app_exe(app) {
-        Some(e) => crate::taskbar::mark_launching(&e),
-        None => crate::taskbar::mark_launching_app(None, launch_icon(app)),
-    }
-    let t = wide(&app.target);
     if app.store {
-        let args = wide(&app.target);
-        ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(args.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+        crate::taskbar::launch_store(&app.target, launch_icon(app));
     } else {
-        ShellExecuteW(None, w!("open"), PCWSTR(t.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+        let exe = app_exe(app);
+        crate::taskbar::launch_process(&app.target, Some(exe.as_deref().unwrap_or(&app.target)), launch_icon(app));
     }
 }
 
@@ -2144,6 +2177,14 @@ pub fn appsfolder_icon(aumid: &str) -> isize {
         load_icon(&Ico::Shell(format!("shell:AppsFolder\\{aumid}"))).map(|px| pixels_icon(&px)).unwrap_or(0)
     };
     MADE.with(|m| m.borrow_mut().insert(aumid.to_string(), h));
+    h
+}
+
+pub fn target_icon(target: &str) -> isize {
+    thread_local! { static MADE: RefCell<HashMap<String, isize>> = RefCell::new(HashMap::new()); }
+    if let Some(h) = MADE.with(|m| m.borrow().get(target).copied()) { return h; }
+    let h = unsafe { load_icon(&Ico::Shell(target.to_string())).map(|px| pixels_icon(&px)).unwrap_or(0) };
+    MADE.with(|m| m.borrow_mut().insert(target.to_string(), h));
     h
 }
 

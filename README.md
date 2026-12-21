@@ -94,6 +94,13 @@ Grab a window by its title bar, flick, and let go:
   environment variable `AWM_<KEY>`. For a debug log, set `AWM_LOG` to a file path.
 - If AWM ever stops while the Windows taskbar is hidden, run `awm.exe --restore`.
 
+## Report a problem
+
+First, [search the open issues](https://github.com/ArchKeyboard734/ArchsWindowsMods/issues?q=is%3Aissue%20is%3Aopen).
+If someone has already reported the problem, add any new details there. Otherwise,
+[open a new issue](https://github.com/ArchKeyboard734/ArchsWindowsMods/issues/new) with your AWM and Windows
+versions, what you did, what you expected and what happened.
+
 ## Build it yourself
 
 You need Rust and a MinGW-w64 gcc on PATH (for example

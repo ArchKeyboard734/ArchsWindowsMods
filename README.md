@@ -112,6 +112,8 @@ cargo build --release
 
 The program is at `target\x86_64-pc-windows-gnu\release\awm.exe`.
 
-Releases build themselves: every push to `main` builds `awm.exe` on GitHub Actions and publishes
-it as a new release (`v<major>.<minor>.<build>`, from `Cargo.toml`). The logo is `res/awm.svg`;
+To publish a release, set the version in `Cargo.toml`, `res/awm.rc` and `res/awm.manifest`, then
+push a matching tag (for example `v0.3.0`); GitHub Actions builds `awm.exe` and publishes it. After
+changing anything in `res/awm.rc` or the manifest, rebuild `res/awm-icon.o` (the command is in
+`build.rs`). The logo is `res/awm.svg`;
 `res/svgico.cs` turns it into the icon files. `legacy/` holds the old AutoHotkey prototype.

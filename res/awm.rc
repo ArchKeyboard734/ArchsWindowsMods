@@ -2,3 +2,32 @@
 2 ICON "awm-off.ico"
 3 ICON "awm-tray.ico"
 4 ICON "awm-tray-off.ico"
+
+// app manifest (resource type 24)
+1 24 "awm.manifest"
+
+// what Explorer's Properties > Details shows; keep the version in step with Cargo.toml
+1 VERSIONINFO
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
+FILEOS 0x40004
+FILETYPE 0x1
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904B0"
+    BEGIN
+      VALUE "CompanyName", "ArchKeyboard734"
+      VALUE "FileDescription", "AWM - Arch's Windows Mods"
+      VALUE "FileVersion", "0.3.0"
+      VALUE "InternalName", "awm"
+      VALUE "OriginalFilename", "awm.exe"
+      VALUE "ProductName", "AWM"
+      VALUE "ProductVersion", "0.3.0"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x0409, 1200
+  END
+END

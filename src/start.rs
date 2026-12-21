@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
 use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
-use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SHGetFileInfoW, SHGetImageList, SHParseDisplayName, ShellExecuteW, SHFILEINFOW, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHIL_EXTRALARGE};
+use windows::Win32::UI::Shell::{BHID_EnumItems, FOLDERID_AppsFolder, IEnumShellItems, IShellItem, SHGetKnownFolderItem, KF_FLAG_DEFAULT, SIGDN, SIGDN_NORMALDISPLAY, SIGDN_PARENTRELATIVEPARSING, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY, SHGetFileInfoW, SHGetImageList, SHParseDisplayName, ShellExecuteW, SHFILEINFOW, SHGFI_PIDL, SHGFI_SYSICONINDEX, SHIL_EXTRALARGE};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::canvas::*;
@@ -328,35 +328,57 @@ fn rescan_local() {
     spawn_icons();
 }
 
-/// Reads the shortcuts and games right away, then (on a background thread) asks PowerShell for
-/// the Store apps, which have no shortcut files.
+/// Reads the shortcuts and games right away, then (on a background thread) the Store apps, which
+/// have no shortcut files.
 pub fn preload() {
     rescan_local();
     std::thread::spawn(|| {
-        let out = std::process::Command::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Get-StartApps | ForEach-Object { $_.Name + '|' + $_.AppID }",
-            ])
-            .creation_flags(0x0800_0000)
-            .output();
-        let Ok(out) = out else { return };
-        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let found = store_apps();
         if let Ok(mut g) = APPS.lock() {
-            for line in text.lines() {
-                if let Some((name, id)) = line.trim().rsplit_once('|') {
-                    if id.contains('!') {
-                        let target = format!("shell:AppsFolder\\{id}");
-                        add_app(&mut g, name.to_string(), target.clone(), true, Ico::Shell(target), "");
-                    }
-                }
+            for (name, id) in found {
+                let target = format!("shell:AppsFolder\\{id}");
+                add_app(&mut g, name, target.clone(), true, Ico::Shell(target), "");
             }
             g.sort_by(|a, b| a.lname.cmp(&b.lname));
         }
         spawn_icons();
     });
+}
+
+/// (name, AppID) of every Store app, from the shell's Apps folder.
+fn store_apps() -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    unsafe {
+        let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        let items: windows::core::Result<IEnumShellItems> =
+            SHGetKnownFolderItem::<IShellItem>(&FOLDERID_AppsFolder, KF_FLAG_DEFAULT, None)
+                .and_then(|folder| folder.BindToHandler(None, &BHID_EnumItems));
+        if let Ok(items) = items {
+            let text = |item: &IShellItem, form: SIGDN| {
+                let p = item.GetDisplayName(form).ok()?;
+                let s = p.to_string().ok();
+                CoTaskMemFree(Some(p.0 as *const c_void));
+                s
+            };
+            loop {
+                let mut next = [None];
+                let mut got = 0u32;
+                if items.Next(&mut next, Some(&mut got)).is_err() || got == 0 {
+                    break;
+                }
+                let Some(item) = next[0].take() else { break };
+                let (Some(name), Some(id)) = (text(&item, SIGDN_NORMALDISPLAY), text(&item, SIGDN_PARENTRELATIVEPARSING)) else { continue };
+                // a "!" marks a packaged (Store) app; the rest have shortcut files
+                if id.contains('!') {
+                    found.push((name, id));
+                }
+            }
+        }
+        if com {
+            CoUninitialize();
+        }
+    }
+    found
 }
 
 /// Indices into the app list that match `q`, best matches first.

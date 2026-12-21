@@ -1,6 +1,6 @@
 [package]
 name = "awm"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "AWM - Arch's Windows Mods: flick windows around, plus a custom multi-layer taskbar."
 

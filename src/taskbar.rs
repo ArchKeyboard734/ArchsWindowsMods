@@ -191,30 +191,10 @@ fn resolve_mon(c: &BarCfg, mons: &[Mon]) -> Option<usize> {
     }
 }
 
-// Steam's windows belong to its CEF helper. Match and launch them by the client
-// in the same installation, including pins saved from those windows by older AWM.
-fn steam_client(exe: &std::path::Path) -> Option<std::path::PathBuf> {
-    if !exe.file_name()?.eq_ignore_ascii_case("steamwebhelper.exe") {
-        return None;
-    }
-    // bin\cef\cef.win64\steamwebhelper.exe (also cef.win7 and cef.win7x64)
-    let cef = exe.parent()?.parent()?;
-    let bin = cef.parent()?;
-    if !cef.file_name()?.eq_ignore_ascii_case("cef") || !bin.file_name()?.eq_ignore_ascii_case("bin") {
-        return None;
-    }
-    let client = bin.parent()?.join("steam.exe");
-    client.is_file().then_some(client)
-}
-
-fn taskbar_exe(path: String) -> String {
-    steam_client(path.as_ref()).map(|p| p.to_string_lossy().into_owned()).unwrap_or(path)
-}
-
 fn taskbar_pins(paths: impl IntoIterator<Item = String>) -> Vec<String> {
     let mut pins: Vec<String> = Vec::new();
     for path in paths {
-        let exe = taskbar_exe(path);
+        let exe = crate::launcher::resolve(path, None);
         if !pins.iter().any(|p| p.eq_ignore_ascii_case(&exe)) {
             pins.push(exe);
         }
@@ -224,20 +204,36 @@ fn taskbar_pins(paths: impl IntoIterator<Item = String>) -> Vec<String> {
 
 #[test]
 fn steam_window_and_old_pin_use_the_client_in_the_same_installation() {
-    let root = std::env::temp_dir().join(format!("AWM Steam test {}", std::process::id()));
+    let temp = std::env::temp_dir().join(format!("AWM Steam test {}", std::process::id()));
+    let root = temp.join("Steam");
+    std::fs::create_dir(&temp).unwrap();
     std::fs::create_dir(&root).unwrap();
     let client = root.join("steam.exe");
     let helper = root.join(r"bin\cef\cef.win64\SteamWebHelper.exe").to_string_lossy().into_owned();
-    assert_eq!(taskbar_exe(helper.clone()), helper);
+    assert_eq!(crate::launcher::resolve(helper.clone(), None), helper);
     std::fs::File::create(&client).unwrap();
     let target = client.to_string_lossy().into_owned();
     let other = root.join("other.exe").to_string_lossy().into_owned();
-    let window = taskbar_exe(helper.clone());
+    let window = crate::launcher::resolve(helper.clone(), None);
     let pins = taskbar_pins([helper, other.clone(), target.clone()]);
     std::fs::remove_file(client).unwrap();
     std::fs::remove_dir(root).unwrap();
+    std::fs::remove_dir(temp).unwrap();
     assert_eq!(window, target);
     assert_eq!(pins, [target, other]);
+}
+
+#[test]
+fn newly_identified_helper_keeps_the_first_pin_and_the_other_windows_in_place() {
+    let mut sh = Shared {
+        pins: vec!["helper.exe".into(), "other.exe".into(), "client.exe".into()],
+        order: vec![Item::P("helper.exe".into()), Item::W(8), Item::P("other.exe".into()), Item::P("client.exe".into())],
+        ..Shared::default()
+    };
+    assert!(sh.repair_pin("Helper.exe", "client.exe"));
+    assert_eq!(sh.pins, ["client.exe", "other.exe"]);
+    assert!(sh.order == [Item::P("client.exe".into()), Item::W(8), Item::P("other.exe".into())]);
+    assert!(!sh.repair_pin("Helper.exe", "client.exe"));
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -365,7 +361,7 @@ struct Entry {
     icon: isize,
     icon_at: f64,
     minimized: bool,
-    path: String, // full exe path of the window's process
+    path: String, // launch executable used for pinning and window matching
     src: isize,   // the window's own icon handle our copy was made from
     own: bool,    // `icon` is a copy we must destroy (not a shared exe icon)
     /// its window went away at this time: the button stays a moment, in case the app puts up
@@ -1515,6 +1511,34 @@ fn item_of(sh: &Shared, h: Hit) -> Option<Item> {
 }
 
 impl Shared {
+    // An old pin may only become identifiable once its helper has a live parent.
+    // Keep the first slot if both the helper and client were pinned.
+    fn repair_pin(&mut self, helper: &str, client: &str) -> bool {
+        let Some(i) = pin_of(self, helper) else { return false };
+        let first = match pin_of(self, client) {
+            Some(j) => {
+                self.pins.remove(i.max(j));
+                i.min(j)
+            }
+            None => i,
+        };
+        self.pins[first] = client.to_string();
+        let mut taken = false;
+        self.order.retain_mut(|item| {
+            let Item::P(p) = item else { return true };
+            if !p.eq_ignore_ascii_case(helper) && !p.eq_ignore_ascii_case(client) {
+                return true;
+            }
+            if taken {
+                return false;
+            }
+            *p = client.to_string();
+            taken = true;
+            true
+        });
+        true
+    }
+
     /// Keeps the order list in step with the pins and the open windows: pinned apps and
     /// unpinned windows share one list, so they can be mixed freely. Returns true if it changed.
     fn sync_order(&mut self) -> bool {
@@ -2621,16 +2645,19 @@ unsafe fn window_aumid(hwnd: HWND) -> Option<String> {
 pub(crate) unsafe fn exe_path(hwnd: HWND) -> String {
     let mut pid = 0u32;
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
-    let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return String::new() };
+    process_image(pid).map(|p| p.0).unwrap_or_default()
+}
+
+pub(crate) unsafe fn process_image(pid: u32) -> Option<(String, Option<u64>)> {
+    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
     let mut buf = [0u16; 520];
     let mut len = buf.len() as u32;
     let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+    let (mut c, mut e, mut k, mut u) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    let created = GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u).ok()
+        .map(|_| (c.dwHighDateTime as u64) << 32 | c.dwLowDateTime as u64);
     let _ = CloseHandle(h);
-    if ok {
-        String::from_utf16_lossy(&buf[..len as usize])
-    } else {
-        String::new()
-    }
+    ok.then(|| (String::from_utf16_lossy(&buf[..len as usize]), created))
 }
 
 unsafe extern "system" fn timer_cb(_h: HWND, _m: u32, _id: usize, _t: u32) {
@@ -2746,6 +2773,7 @@ unsafe fn refresh() {
     let now = now_ms();
     let fg = current_fg();
     let mut infos = Vec::new();
+    let mut resolved = Vec::new();
     for h in wins {
         let hw = HWND(h as *mut c_void);
         let (icon, mut at, mut src, mut path) = known.get(&h).cloned().unwrap_or((0, 0.0, 0, String::new()));
@@ -2763,7 +2791,11 @@ unsafe fn refresh() {
             at = now;
         }
         if path.is_empty() {
-            path = taskbar_exe(exe_path(hw));
+            let image = exe_path(hw);
+            path = crate::launcher::resolve(image.clone(), Some(hw));
+            if !path.eq_ignore_ascii_case(&image) {
+                resolved.push((image, path.clone()));
+            }
         }
         infos.push(Info { hwnd: h, title: window_title(hw), icon_at: at, minimized: IsIconic(hw).as_bool(), path, new_copy, src });
     }
@@ -2782,7 +2814,14 @@ unsafe fn refresh() {
         Ok(mut b) => b
             .as_mut()
             .map(|sh| {
-                let mut ch = sh.apply(infos, fg, tray, audio, net);
+                let mut repaired = false;
+                for (helper, client) in &resolved {
+                    repaired |= sh.repair_pin(helper, client);
+                }
+                if repaired && std::env::var_os("AWM_PINS").is_none() {
+                    save_pins(&sh.pins);
+                }
+                let mut ch = sh.apply(infos, fg, tray, audio, net) || repaired;
                 let m = crate::media::snap();
                 if m != sh.media {
                     sh.media = m;

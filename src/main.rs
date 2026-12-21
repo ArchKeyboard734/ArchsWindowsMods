@@ -16,6 +16,7 @@ mod ezimage;
 mod ezsnip;
 mod flick;
 mod hovercard;
+mod launcher;
 mod media;
 mod popfx;
 mod progress;

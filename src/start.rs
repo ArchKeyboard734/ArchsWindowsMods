@@ -2005,6 +2005,15 @@ fn lnk_target(path: &str) -> Option<String> {
     }
 }
 
+/// Resolve only plausible Start shortcuts for a helper. Loading a shell link can
+/// call out to other processes, so never hold the app list lock while doing it.
+pub(crate) fn shortcut_exes(matches: impl Fn(&str) -> bool) -> Vec<String> {
+    let links: Vec<_> = APPS.lock().map(|apps| apps.iter()
+        .filter(|a| a.target.to_ascii_lowercase().ends_with(".lnk") && matches(&a.lname))
+        .map(|a| a.target.clone()).collect()).unwrap_or_default();
+    links.iter().filter_map(|p| lnk_target(p)).filter(|p| p.to_ascii_lowercase().ends_with(".exe")).collect()
+}
+
 /// The .exe behind an app entry, if it has one (what the taskbar pins).
 fn app_exe(app: &App) -> Option<String> {
     let t = &app.target;

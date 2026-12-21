@@ -34,10 +34,19 @@ pub const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
 /// AWM's logo (res/awm.svg, compiled into the exe as icon 1; the grey "AWM is off" copy is
 /// icon 2) at `size` px, picked by Windows from the sizes the icon file holds.
 pub fn logo_icon(size: i32, off: bool) -> HICON {
+    load_resource_icon(if off { 2 } else { 1 }, size)
+}
+
+/// The tray's own logo (res/awm-tray.svg, "AWMa": icon 3; grey "AWM is off" copy: icon 4). Only the
+/// tray uses it; everything else (Settings, the exe) shows the plain AWM logo above.
+fn tray_icon(size: i32, off: bool) -> HICON {
+    load_resource_icon(if off { 4 } else { 3 }, size)
+}
+
+fn load_resource_icon(id: usize, size: i32) -> HICON {
     unsafe {
         let inst = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).ok().map(|m| HINSTANCE(m.0));
-        let id = PCWSTR(if off { 4 } else { 3 } as *const u16);
-        match LoadImageW(inst, id, IMAGE_ICON, size, size, LR_DEFAULTCOLOR) {
+        match LoadImageW(inst, PCWSTR(id as *const u16), IMAGE_ICON, size, size, LR_DEFAULTCOLOR) {
             Ok(h) => HICON(h.0),
             Err(_) => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
         }
@@ -93,7 +102,7 @@ pub fn set_off(off: bool) {
     unsafe {
         let hwnd = HWND(TRAY.load(Ordering::Relaxed) as *mut c_void);
         let px = GetSystemMetrics(SM_CXSMICON).max(16);
-        let new = logo_icon(px, off);
+        let new = tray_icon(px, off);
         let old = ICON.swap(new.0 as isize, Ordering::Relaxed);
         refresh_tray(hwnd);
         let _ = DestroyIcon(HICON(old as *mut c_void));
@@ -203,7 +212,7 @@ pub unsafe fn create(inst: HINSTANCE) -> HWND {
     .unwrap();
     TRAY.store(hwnd.0 as isize, Ordering::Relaxed);
     let px = GetSystemMetrics(SM_CXSMICON).max(16);
-    let icon = logo_icon(px, crate::util::awm_off());
+    let icon = tray_icon(px, crate::util::awm_off());
     ICON.store(icon.0 as isize, Ordering::Relaxed);
     let nid = tray_data(hwnd, icon, &tip_text());
     let _ = Shell_NotifyIconW(NIM_ADD, &nid);

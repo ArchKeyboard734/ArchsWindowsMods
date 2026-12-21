@@ -1191,6 +1191,11 @@ unsafe extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
         }
+        WM_TIMER if wp.0 == TRAY_TIMER => {
+            let _ = KillTimer(Some(hwnd), TRAY_TIMER);
+            dismiss_me(hwnd);
+            LRESULT(0)
+        }
         WM_TIMER if wp.0 == AIM_TIMER => {
             let _ = KillTimer(Some(hwnd), AIM_TIMER);
             let mut pt = POINT::default();
@@ -1396,9 +1401,19 @@ unsafe extern "system" fn pop_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         dismiss_me(hwnd);
                     }
                     Act::Tray(o, u) => {
-                        let rightc = u & 0x8000_0000 != 0;
-                        dismiss_me(hwnd);
-                        traymirror::click(o, u & 0x7FFF_FFFF, rightc);
+                        let (rightc, u) = (u & 0x8000_0000 != 0, u & 0x7FFF_FFFF);
+                        if rightc {
+                            dismiss_me(hwnd);
+                            traymirror::click(o, u, true);
+                        } else if traymirror::second_press(o, u) {
+                            let _ = KillTimer(Some(hwnd), TRAY_TIMER);
+                            dismiss_me(hwnd);
+                            traymirror::double_click(o, u);
+                        } else {
+                            // if the app takes the focus meanwhile, the popup closes then
+                            traymirror::click(o, u, false);
+                            SetTimer(Some(hwnd), TRAY_TIMER, windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime(), None);
+                        }
                     }
                     Act::Slider | Act::Seek => {}
                     Act::MediaPrev => media::send(media::Cmd::Prev),
@@ -1529,6 +1544,9 @@ fn sub_parent() -> Option<usize> {
 
 /// The pointer's last few spots on the menu (screen px), for heading-toward-the-submenu.
 const AIM_TIMER: usize = 3;
+/// After a left click on a tray icon in the overflow popup, it stays up for the double-click
+/// time (a second click there makes it a double-click), then closes.
+const TRAY_TIMER: usize = 4;
 const AIM_PAUSE_MS: u32 = 250;
 thread_local! {
     static TRAIL: RefCell<Vec<(f32, f32)>> = const { RefCell::new(Vec::new()) };

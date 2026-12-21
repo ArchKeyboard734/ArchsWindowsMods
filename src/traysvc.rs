@@ -426,6 +426,33 @@ pub fn click(owner: isize, uid: u32, right: bool) -> bool {
     true
 }
 
+/// The second half of a double-click on a hosted icon (the first went out as a click): what a
+/// real double-click on the taskbar sends the app.
+pub fn double_click(owner: isize, uid: u32) -> bool {
+    let Some((hwnd, msg, version)) = ICONS.with(|i| i.borrow().iter().find(|ic| ic.hwnd == owner && ic.uid == uid).map(|ic| (ic.hwnd, ic.msg, ic.version))) else {
+        return false;
+    };
+    if msg == 0 {
+        return false;
+    }
+    unsafe {
+        let h = HWND(hwnd as *mut c_void);
+        crate::traymirror::allow_front(hwnd);
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let events: &[u32] = if version >= 4 { &[WM_LBUTTONDBLCLK, WM_LBUTTONUP, NIN_SELECT] } else { &[WM_LBUTTONDBLCLK, WM_LBUTTONUP] };
+        for &ev in events {
+            let (w, l) = if version >= 4 {
+                (((pt.y as u16 as usize) << 16) | pt.x as u16 as usize, ((uid as usize & 0xFFFF) << 16) | ev as usize)
+            } else {
+                (uid as usize, ev as usize)
+            };
+            let _ = PostMessageW(Some(h), msg, WPARAM(w), LPARAM(l as isize));
+        }
+    }
+    true
+}
+
 /// For the log: what is hosted right now.
 pub fn describe() -> String {
     ICONS.with(|i| {

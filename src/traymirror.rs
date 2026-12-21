@@ -220,12 +220,85 @@ pub fn scan() -> Vec<TrayIcon> {
     icons
 }
 
+/// The last left click sent to an icon: (owner, uid, when, pointer x, y), to tell a double-click.
+static LAST_LEFT: std::sync::Mutex<(isize, u32, f64, i32, i32)> = std::sync::Mutex::new((0, 0, -1e9, 0, 0));
+
+/// Whether a left press on this icon now is the second half of a double-click: within Windows'
+/// double-click time of the last left click sent to the same icon, and near where that was.
+pub fn second_press(owner: isize, uid: u32) -> bool {
+    let Ok(last) = LAST_LEFT.lock() else { return false };
+    let (o, u, t, x, y) = *last;
+    if o != owner || u != uid || crate::util::now_ms() - t > unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() } as f64 {
+        return false;
+    }
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+        (pt.x - x).abs() <= GetSystemMetrics(SM_CXDOUBLECLK).max(4) && (pt.y - y).abs() <= GetSystemMetrics(SM_CYDOUBLECLK).max(4)
+    }
+}
+
+fn note_left(owner: isize, uid: u32, double: bool) {
+    let mut pt = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut pt);
+    }
+    if let Ok(mut last) = LAST_LEFT.lock() {
+        // after a double-click the next click starts afresh (a third click is a single one)
+        *last = if double { (0, 0, -1e9, 0, 0) } else { (owner, uid, crate::util::now_ms(), pt.x, pt.y) };
+    }
+}
+
+/// Lets the icon's app (and Explorer, which passes the click on) bring a window to the front:
+/// AWM had the user's click, so it may hand that right on. Without this an app that opens its
+/// window on a click often can't, and the window stays behind or only flashes.
+pub(crate) unsafe fn allow_front(owner: isize) {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(HWND(owner as *mut c_void), Some(&mut pid));
+    if pid != 0 {
+        let _ = AllowSetForegroundWindow(pid);
+    }
+    if let Some(tray) = crate::traysvc::explorer_tray() {
+        let mut epid = 0u32;
+        GetWindowThreadProcessId(tray, Some(&mut epid));
+        if epid != 0 && epid != pid {
+            let _ = AllowSetForegroundWindow(epid);
+        }
+    }
+}
+
 /// Click an icon like a real user would: post the mouse messages to Explorer's toolbar.
 pub fn click(owner: isize, uid: u32, right: bool) -> bool {
+    if !right {
+        note_left(owner, uid, false);
+    }
     if crate::traysvc::active() {
         return crate::traysvc::click(owner, uid, right);
     }
-    unsafe {
+    let msgs: &[(u32, usize)] = if right {
+        &[(WM_MOUSEMOVE, 0), (WM_RBUTTONDOWN, 0x0002), (WM_RBUTTONUP, 0)]
+    } else {
+        &[(WM_MOUSEMOVE, 0), (WM_LBUTTONDOWN, 0x0001), (WM_LBUTTONUP, 0)]
+    };
+    unsafe { post_to_button(owner, uid, msgs) }
+}
+
+/// The second half of a double-click (the first went out as a click): what Explorer's toolbar
+/// gets from a real double-click, so it passes WM_LBUTTONDBLCLK on to the app. Apps like
+/// SteelSeries GG open their window only on that.
+pub fn double_click(owner: isize, uid: u32) -> bool {
+    note_left(owner, uid, true);
+    if crate::traysvc::active() {
+        return crate::traysvc::double_click(owner, uid);
+    }
+    unsafe { post_to_button(owner, uid, &[(WM_MOUSEMOVE, 0), (WM_LBUTTONDBLCLK, 0x0001), (WM_LBUTTONUP, 0)]) }
+}
+
+/// Posts mouse messages (message, wParam) to the middle of the icon's button in Explorer's
+/// toolbar, which hands them on to the app as it does real clicks.
+unsafe fn post_to_button(owner: isize, uid: u32, msgs: &[(u32, usize)]) -> bool {
+    allow_front(owner);
+    {
         for tb in toolbars() {
             let Some(rem) = Remote::open(tb.hwnd) else { continue };
             let mut res = 0usize;
@@ -261,10 +334,9 @@ pub fn click(owner: isize, uid: u32, right: bool) -> bool {
                 let b = i32::from_le_bytes(rc[12..16].try_into().unwrap());
                 let (x, y) = ((l + r) / 2, (t + b) / 2);
                 let lp = LPARAM((((y & 0xFFFF) << 16) | (x & 0xFFFF)) as isize);
-                let (down, up, mk) = if right { (WM_RBUTTONDOWN, WM_RBUTTONUP, 0x0002usize) } else { (WM_LBUTTONDOWN, WM_LBUTTONUP, 0x0001usize) };
-                let _ = PostMessageW(Some(tb.hwnd), WM_MOUSEMOVE, WPARAM(0), lp);
-                let _ = PostMessageW(Some(tb.hwnd), down, WPARAM(mk), lp);
-                let _ = PostMessageW(Some(tb.hwnd), up, WPARAM(0), lp);
+                for &(m, wp) in msgs {
+                    let _ = PostMessageW(Some(tb.hwnd), m, WPARAM(wp), lp);
+                }
                 return true;
             }
         }

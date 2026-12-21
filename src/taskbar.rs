@@ -237,6 +237,7 @@ struct Press {
     hit: Hit,
     sx: i32,
     sy: i32,
+    double: bool, // the second press of a double-click on a tray icon
 }
 
 struct Bar {
@@ -1084,7 +1085,7 @@ unsafe extern "system" fn sizing_started(_: windows::Win32::UI::Accessibility::H
     let _ = PostMessageW(Some(hwnd), WM_KEYUP, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0xC000_0001u32 as isize));
     with_bar_only(bh, |bar| {
         bar.mode = Mode::Grip;
-        bar.press = Some(Press { hit: Hit::Grip, sx: 0, sy: 0 });
+        bar.press = Some(Press { hit: Hit::Grip, sx: 0, sy: 0, double: false });
     });
     SetTimer(Some(bh), TIMER_GRIP, 15, None);
 }
@@ -2905,6 +2906,7 @@ enum Act {
     PinMenu(usize),
     Launch(String),
     TrayClick(isize, u32, bool),
+    TrayDouble(isize, u32),
     Popup(Kind, R, Edge, f64, Vec<TrayIcon>),
     BarMenu(usize, bool), // monitor, opened from the clock
     StartMenu(R, Edge, f64),
@@ -3004,6 +3006,9 @@ unsafe fn perform(act: Act, hwnd: HWND) {
         }
         Act::TrayClick(o, u, right) => {
             traymirror::click(o, u, right);
+        }
+        Act::TrayDouble(o, u) => {
+            traymirror::double_click(o, u);
         }
         Act::Popup(kind, anchor, edge, scale, icons) => {
             if kind == Kind::Media {
@@ -4089,7 +4094,11 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             with_bar(hwnd, |bar, sh, cell| {
                 let lay = layout(bar, sh, cell);
                 let h = hit_test(&lay, sh, x, y);
-                bar.press = Some(Press { hit: h, sx: x, sy: y });
+                let double = match h {
+                    Hit::Tray(i) => sh.tray.get(i).is_some_and(|t| traymirror::second_press(t.owner, t.uid)),
+                    _ => false,
+                };
+                bar.press = Some(Press { hit: h, sx: x, sy: y, double });
                 if h == Hit::Grip {
                     bar.mode = Mode::Grip;
                 }
@@ -4119,6 +4128,9 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let lay = layout(bar, sh, cell);
                     let h = hit_test(&lay, sh, x, y);
                     if h == p.hit {
+                        if let (true, Hit::Tray(i)) = (p.double, h) {
+                            return sh.tray.get(i).map(|t| Act::TrayDouble(t.owner, t.uid)).unwrap_or(Act::None);
+                        }
                         return action_for(bar, sh, &lay, h, false);
                     }
                 }

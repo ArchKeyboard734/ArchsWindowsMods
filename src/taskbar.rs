@@ -360,7 +360,7 @@ struct Shared {
     net: Net,
     media: crate::media::Snap,
     exe_icons: HashMap<String, isize>,
-    icon_sizes: HashMap<isize, i32>,
+    app_icons: HashMap<isize, AppIcon>,
     last_minute: u16,
     tick: u32,
 }
@@ -1548,13 +1548,15 @@ fn item_rect(lay: &Layout, h: Hit) -> Option<R> {
 // ============================================================================
 //  Painting
 // ============================================================================
-unsafe fn icon_px(sh_sizes: &mut HashMap<isize, i32>, icon: isize) -> i32 {
-    if let Some(s) = sh_sizes.get(&icon) {
-        return *s;
-    }
+struct AppIcon {
+    size: i32,
+    shadow: Vec<(i32, i32, f32)>, // offsets from the icon's top left and opacity
+}
+
+unsafe fn app_icon(icon: HICON) -> AppIcon {
     let mut size = 32;
     let mut ii: ICONINFO = zeroed();
-    if GetIconInfo(HICON(icon as *mut c_void), &mut ii).is_ok() {
+    if GetIconInfo(icon, &mut ii).is_ok() {
         let mut bm: BITMAP = zeroed();
         let bmp = if !ii.hbmColor.is_invalid() { ii.hbmColor } else { ii.hbmMask };
         if GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) != 0 {
@@ -1567,8 +1569,84 @@ unsafe fn icon_px(sh_sizes: &mut HashMap<isize, i32>, icon: isize) -> i32 {
             let _ = DeleteObject(ii.hbmMask.into());
         }
     }
-    sh_sizes.insert(icon, size);
-    size
+    // Draw on black and white. The difference is how much background shows through,
+    // for both alpha icons and old-style masked icons. GDI's alpha byte isn't reliable.
+    let mut back = Back::new(size * 2, size);
+    for row in back.px_mut().chunks_exact_mut(2 * size as usize) {
+        row[..size as usize].fill(0);
+        row[size as usize..].fill(0xffffff);
+    }
+    let black = DrawIconEx(back.dc, 0, 0, icon, size, size, 0, None, DI_NORMAL);
+    let white = DrawIconEx(back.dc, size, 0, icon, size, size, 0, None, DI_NORMAL);
+    let _ = GdiFlush();
+    let shadow = if black.is_ok() && white.is_ok() {
+        icon_shadow(back.px(), size as usize)
+    } else {
+        Vec::new()
+    };
+    back.free();
+    AppIcon { size, shadow }
+}
+
+// A centred two-pixel blur keeps white strokes visible against the white selector.
+// Cache only the pixels that won't be covered by the icon when we draw it on top.
+fn icon_shadow(pixels: &[u32], size: usize) -> Vec<(i32, i32, f32)> {
+    const WEIGHTS: [f32; 5] = [1.0, 4.0, 6.0, 4.0, 1.0];
+    let stride = size + 4;
+    let mut blur = vec![0.0; stride * stride];
+    let alpha = |x: usize, y: usize| {
+        let i = y * 2 * size + x;
+        1.0 - (pixels[i + size] & 255).saturating_sub(pixels[i] & 255) as f32 / 255.0
+    };
+    for y in 0..size {
+        for x in 0..size {
+            let a = alpha(x, y);
+            if a == 0.0 {
+                continue;
+            }
+            for (dy, wy) in WEIGHTS.iter().enumerate() {
+                for (dx, wx) in WEIGHTS.iter().enumerate() {
+                    blur[(y + dy) * stride + x + dx] += a * wy * wx;
+                }
+            }
+        }
+    }
+    let mut shadow = Vec::new();
+    for (i, weight) in blur.into_iter().enumerate() {
+        let x = (i % stride) as i32 - 2;
+        let y = (i / stride) as i32 - 2;
+        if x >= 0 && y >= 0 && x < size as i32 && y < size as i32 && alpha(x as usize, y as usize) == 1.0 {
+            continue;
+        }
+        let opacity = weight * (0.8 / 256.0);
+        if opacity > 0.0 {
+            shadow.push((x, y, opacity));
+        }
+    }
+    shadow
+}
+
+#[test]
+fn white_icon_casts_a_soft_shadow_on_white() {
+    // A solid white square with transparent margins, like a white app glyph.
+    let mut pixels = [0u32; 16 * 16];
+    for row in pixels.chunks_exact_mut(16).skip(4).take(8) {
+        row[4..12].fill(0xffffffff);
+    }
+    unsafe {
+        let icon = CreateIcon(None, 16, 16, 1, 32, [0xff; 32].as_ptr(), pixels.as_ptr().cast()).unwrap();
+        let mut back = Back::new(16, 16);
+        back.px_mut().fill(0xffffff);
+        draw_app_icon(&back.canvas(), back.dc, &mut HashMap::new(), icon.0 as isize, ' ', 8, 8, 1.0);
+        let _ = GdiFlush();
+        let row: Vec<_> = back.px()[8 * 16..9 * 16].iter().map(|p| p & 255).collect();
+        back.free();
+        let _ = DestroyIcon(icon);
+        assert_eq!(row[1], 255);
+        assert!(row[3] < row[2] && row[2] < 255);
+        assert_eq!(row[4], 255);
+        assert_eq!(row[12], row[3]);
+    }
 }
 
 /// The square used for both the hover highlight and the selector (so they match).
@@ -1976,21 +2054,26 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
-/// An app icon (or a letter tile when there's no icon), centred on (cx, cy).
+/// Draw the app icon or letter tile and return its size for positioning the badge.
 unsafe fn draw_app_icon(
     cv: &crate::canvas::Canvas,
     dc: HDC,
-    sizes: &mut HashMap<isize, i32>,
+    icons: &mut HashMap<isize, AppIcon>,
     icon: isize,
     letter: char,
     cx: i32,
     cy: i32,
     s: f32,
-    font: isize,
-) {
+) -> i32 {
     if icon != 0 {
-        let sz = icon_px(sizes, icon);
-        let _ = DrawIconEx(dc, cx - sz / 2, cy - sz / 2, HICON(icon as *mut c_void), sz, sz, 0, None, DI_NORMAL);
+        let handle = HICON(icon as *mut c_void);
+        let app = icons.entry(icon).or_insert_with(|| app_icon(handle));
+        let (l, t) = (cx - app.size / 2, cy - app.size / 2);
+        for &(x, y, a) in &app.shadow {
+            cv.blend(l + x, t + y, c(0, 0, 0), a);
+        }
+        let _ = DrawIconEx(dc, l, t, handle, app.size, app.size, 0, None, DI_NORMAL);
+        app.size
     } else {
         let hs = (15.0 * s) as i32;
         let b = R { l: cx - hs, t: cy - hs, r: cx + hs, b: cy + hs };
@@ -2011,12 +2094,12 @@ unsafe fn draw_app_icon(
             l.set((px, f));
             f
         });
-        let _ = font;
         text(dc, f, &ch, b, c(235, 235, 235), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        (30.0 * s) as i32
     }
 }
 
-unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, sizes: &mut HashMap<isize, i32>) -> bool {
+unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, icons: &mut HashMap<isize, AppIcon>) -> bool {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(bar.hwnd, &mut ps);
     let (cw, ch) = (bar.rect.w().max(1), bar.rect.h().max(1));
@@ -2175,11 +2258,10 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, sizes: &mut HashMap<i
                         }
                     }
                     // centred in the cell, so it sits dead centre in the selector square
-                    draw_app_icon(&cv, dc, sizes, sl.icon, sl.letter, cx, cy, s, f_time);
+                    let isz = draw_app_icon(&cv, dc, icons, sl.icon, sl.letter, cx, cy, s);
                     // the app's overlay badge (Discord's unread count...) on the icon's bottom-right corner
                     if let Hit::Win(h) = hit {
                         if let Some((ov, sc)) = crate::progress::overlay(*h, now_ms()) {
-                            let isz = if sl.icon != 0 { icon_px(sizes, sl.icon) } else { (30.0 * s) as i32 };
                             let osz = ((16.0 * s) * sc).round().max(1.0) as i32;
                             let (ox, oy) = (cx + isz / 2 - (6.0 * s) as i32, cy + isz / 2 - (6.0 * s) as i32);
                             let _ = DrawIconEx(dc, ox - osz / 2, oy - osz / 2, HICON(ov as *mut c_void), osz, osz, 0, None, DI_NORMAL);
@@ -2300,7 +2382,7 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, sizes: &mut HashMap<i
         let off = 1.0 - sl.appear;
         let cx = (sl.x + ox * off * sl.w + sl.w / 2.0).round() as i32;
         let cy = (sl.y + oy * off * sl.h + sl.h / 2.0).round() as i32;
-        draw_app_icon(&cv, dc, sizes, sl.icon, sl.letter, cx, cy, s, f_time);
+        draw_app_icon(&cv, dc, icons, sl.icon, sl.letter, cx, cy, s);
     }
 
     // quick-settings icons
@@ -2849,7 +2931,7 @@ impl Shared {
         let mut keep = Vec::new();
         for (ic, t) in std::mem::take(&mut self.dead_icons) {
             if now - t > 1000.0 {
-                self.icon_sizes.remove(&ic);
+                self.app_icons.remove(&ic);
                 let _ = DestroyIcon(HICON(ic as *mut c_void));
             } else {
                 keep.push((ic, t));
@@ -3715,10 +3797,10 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
     match msg {
         WM_PAINT => {
-            let mut sizes = SH
-                .with(|s| s.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(|x| std::mem::take(&mut x.icon_sizes))))
+            let mut icons = SH
+                .with(|s| s.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(|x| std::mem::take(&mut x.app_icons))))
                 .unwrap_or_default();
-            let painted = with_bar(hwnd, |bar, sh, cell| paint(bar, sh, cell, &mut sizes));
+            let painted = with_bar(hwnd, |bar, sh, cell| paint(bar, sh, cell, &mut icons));
             let done = painted.is_some();
             if painted == Some(true) {
                 SetTimer(Some(hwnd), TIMER_ANIM, 15, None); // next animation frame
@@ -3726,7 +3808,7 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             SH.with(|s| {
                 if let Ok(mut b) = s.try_borrow_mut() {
                     if let Some(x) = b.as_mut() {
-                        x.icon_sizes = sizes;
+                        x.app_icons = icons;
                     }
                 }
             });

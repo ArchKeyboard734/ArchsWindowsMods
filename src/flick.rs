@@ -217,18 +217,16 @@ pub struct App {
     swap: bool,
 }
 
-const SKIP_CLASSES: [&str; 14] = [
+const SKIP_CLASSES: [&str; 12] = [
     "AWMEzEdit",
     "AWMSnip",
     "AWMGallery",
-    "AWMEzView",
     "Progman",
     "WorkerW",
     "Shell_TrayWnd",
     "Shell_SecondaryTrayWnd",
     "FlickOverlay",
     "AWMTaskbar",
-    "AWMTip",
     "AWMCard",
     "AWMSubmenu",
     "AWMTray",

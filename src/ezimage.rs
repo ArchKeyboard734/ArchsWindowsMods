@@ -30,6 +30,8 @@ pub static FILES: AtomicBool = AtomicBool::new(true);
 pub static MAX: AtomicU32 = AtomicU32::new(128);
 /// Recording is paused: copies are not kept until it is resumed.
 pub static PAUSED: AtomicBool = AtomicBool::new(false);
+/// A new snip opens in the editor right away (copied images never do).
+pub static EDIT_SNIPS: AtomicBool = AtomicBool::new(false);
 /// Minutes after its last edit an image is deleted; 0 = never (the default).
 pub static EXPIRE_MIN: AtomicU32 = AtomicU32::new(0);
 
@@ -107,7 +109,9 @@ fn save_index(v: &[Item]) {
         s.push_str(&format!("{} {} {} {:x} {} {}\n", it.id, it.w, it.h, it.hash, it.pinned as u8, it.snip as u8));
     }
     let _ = std::fs::create_dir_all(dir());
-    let _ = std::fs::write(dir().join("index.txt"), s);
+    if let Err(e) = crate::util::write_whole(&dir().join("index.txt"), s.as_bytes()) {
+        log(&format!("ezimage: index not saved ({e})"));
+    }
 }
 
 /// Drop images past the limit (oldest first) and, when expiry is on, the ones not edited for
@@ -158,6 +162,9 @@ pub(crate) fn add(px: Vec<u8>, w: u32, h: u32, snip: bool) {
                 save_index(&g);
             }
             changed();
+            if snip {
+                snipped(id);
+            }
             return;
         }
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -173,7 +180,22 @@ pub(crate) fn add(px: Vec<u8>, w: u32, h: u32, snip: bool) {
         }
         log(&format!("ezimage: added {id} {w}x{h}{}", if snip { " (snip)" } else { "" }));
         changed();
+        if snip {
+            snipped(id);
+        }
     });
+}
+
+const WM_SNIPPED: u32 = WM_APP + 2;
+
+/// Tell the UI thread a snip is saved (it opens in the editor, when that is wanted).
+fn snipped(id: u64) {
+    let h = CLIP_HWND.load(Ordering::Relaxed);
+    if h != 0 && EDIT_SNIPS.load(Ordering::Relaxed) {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as *mut c_void)), WM_SNIPPED, WPARAM(id as usize), LPARAM(0));
+        }
+    }
 }
 
 /// Tell the UI thread the list changed (the gallery redraws, the button pulses).
@@ -351,13 +373,18 @@ fn parse_dib(b: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let bits = u16::from_le_bytes([b[14], b[15]]);
     let comp = rd32(16);
     let used = rd32(32) as usize;
-    if w <= 0 || hraw == 0 || !(bits == 24 || bits == 32) || !(comp == 0 || comp == 3) {
+    if hsize < 40 || w <= 0 || hraw == 0 || !(bits == 24 || bits == 32) || !(comp == 0 || comp == 3) {
         return None;
     }
     let (h, bottom_up) = (hraw.unsigned_abs(), hraw > 0);
     let w = w as u32;
+    // the sizes are the copying app's word: anything too big to be a picture is left alone (the
+    // same limit as for files), so nothing below can overflow
+    if w as u64 * h as u64 > 100_000_000 {
+        return None;
+    }
     let mut off = hsize + if comp == 3 && hsize == 40 { 12 } else { 0 } + used * 4;
-    let stride = ((w * bits as u32 + 31) / 32 * 4) as usize;
+    let stride = (w as usize * bits as usize).div_ceil(32) * 4;
     // some apps put the pixels right after a V5 header without counting the masks
     if b.len() < off + stride * h as usize {
         off = hsize;
@@ -389,6 +416,52 @@ fn parse_dib(b: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((out, w, h))
 }
 
+#[test]
+fn clipboard_images_with_impossible_sizes_are_ignored() {
+    let dib = |w: i32, h: i32, px: usize| {
+        let mut b = vec![0u8; 40 + px];
+        b[0] = 40;
+        b[4..8].copy_from_slice(&w.to_le_bytes());
+        b[8..12].copy_from_slice(&h.to_le_bytes());
+        b[14] = 32;
+        b
+    };
+    assert_eq!(parse_dib(&dib(2, 2, 16)).map(|x| (x.0.len(), x.1, x.2)), Some((16, 2, 2)));
+    assert!(parse_dib(&dib(2, 2, 15)).is_none());
+    assert!(parse_dib(&dib(1 << 27, 1, 64)).is_none()); // 32 bits of row length used to wrap to 0
+    assert!(parse_dib(&dib(65536, 65536, 64)).is_none());
+    assert!(parse_dib(&dib(2, i32::MIN, 64)).is_none());
+}
+
+#[test]
+fn an_edited_image_replaces_the_stored_one_even_if_that_was_deleted_meanwhile() {
+    let root = std::env::temp_dir().join(format!("AWM ezimage test {}", std::process::id()));
+    std::env::set_var("APPDATA", &root);
+    std::fs::create_dir_all(dir()).unwrap();
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        save_png(&path_of(7), &[255; 4 * 6], 3, 2).unwrap();
+        ITEMS.lock().unwrap().push(Item { id: 7, w: 3, h: 2, hash: 0, pinned: true, snip: true });
+        let px = [10, 20, 30, 255, 40, 50, 60, 255];
+        assert!(overwrite(7, &px, 2, 1));
+        let again = load_file(&path_of(7).to_string_lossy()).unwrap();
+        let kept = items();
+        // deleted while the editor has it open
+        std::fs::remove_file(path_of(7)).unwrap();
+        ITEMS.lock().unwrap().clear();
+        assert!(overwrite(7, &px, 2, 1));
+        let back = (items().len(), path_of(7).is_file());
+        // nowhere to write it: says so
+        std::fs::remove_dir_all(&root).unwrap();
+        let lost = overwrite(7, &px, 2, 1);
+        ITEMS.lock().unwrap().clear();
+        assert_eq!(again, (px.to_vec(), 2, 1));
+        assert_eq!((kept.len(), kept[0].w, kept[0].h, kept[0].pinned), (1, 2, 1, true));
+        assert_eq!(back, (1, true));
+        assert!(!lost);
+    }
+}
+
 /// Put BGRA pixels on the clipboard (as a 32-bit DIB) without the watcher re-adding them.
 pub unsafe fn copy_pixels(px: &[u8], w: u32, h: u32) {
     let hwnd = HWND(CLIP_HWND.load(Ordering::Relaxed) as *mut c_void);
@@ -397,6 +470,7 @@ pub unsafe fn copy_pixels(px: &[u8], w: u32, h: u32) {
     let Ok(g) = GlobalAlloc(GMEM_MOVEABLE, size) else { return };
     let p = GlobalLock(g) as *mut u8;
     if p.is_null() {
+        let _ = GlobalFree(Some(g));
         return;
     }
     let dst = std::slice::from_raw_parts_mut(p, size);
@@ -460,6 +534,10 @@ unsafe extern "system" fn clip_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             crate::taskbar::ez_changed();
             LRESULT(0)
         }
+        WM_SNIPPED => {
+            crate::ezedit::open(wp.0 as u64);
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
     }
 }
@@ -496,34 +574,28 @@ pub fn remove(id: u64) {
     }
 }
 
-/// A `tw` x `th` thumbnail of an image that fills the box (cropped to it), straight ARGB.
+/// A `tw` x `th` thumbnail with the whole image in the middle of it, in its own proportions (the
+/// rest is see-through), straight ARGB.
 pub unsafe fn thumb(id: u64, tw: i32, th: i32) -> Option<Vec<u32>> {
-    let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-    let wp = wide(&path_of(id).to_string_lossy());
-    let dec = f.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
-    let frame = dec.GetFrame(0).ok()?;
-    let (mut w, mut h) = (0u32, 0u32);
-    frame.GetSize(&mut w, &mut h).ok()?;
-    if w == 0 || h == 0 {
-        return None;
-    }
-    let k = (tw as f64 / w as f64).max(th as f64 / h as f64);
-    let (sw, sh) = (((w as f64 * k).ceil() as u32).max(tw as u32), ((h as f64 * k).ceil() as u32).max(th as u32));
-    let sc = f.CreateBitmapScaler().ok()?;
-    sc.Initialize(&frame, sw, sh, WICBitmapInterpolationModeFant).ok()?;
-    let conv = f.CreateFormatConverter().ok()?;
-    conv.Initialize(&sc, &GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
-    let rc = WICRect { X: ((sw as i32 - tw) / 2).max(0), Y: ((sh as i32 - th) / 2).max(0), Width: tw, Height: th };
-    let mut buf = vec![0u32; (tw * th) as usize];
-    let bytes = std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len() * 4);
-    conv.CopyPixels(&rc, (tw * 4) as u32, bytes).ok()?;
-    Some(buf)
+    let (px, w, h) = fitted(&path_of(id).to_string_lossy(), tw, th)?;
+    Some(centered(&px, w, h, tw, th))
 }
 
-/// An image scaled to fit `mw` x `mh` (never enlarged), straight ARGB, with its size.
-pub unsafe fn fitted(id: u64, mw: i32, mh: i32) -> Option<(Vec<u32>, i32, i32)> {
+/// `px` (w x h) in the middle of a see-through `tw` x `th` box that it fits in.
+pub(crate) fn centered(px: &[u32], w: i32, h: i32, tw: i32, th: i32) -> Vec<u32> {
+    let mut out = vec![0u32; (tw * th) as usize];
+    let (l, t) = ((tw - w) / 2, (th - h) / 2);
+    for y in 0..h {
+        let i = ((t + y) * tw + l) as usize;
+        out[i..i + w as usize].copy_from_slice(&px[(y * w) as usize..((y + 1) * w) as usize]);
+    }
+    out
+}
+
+/// An image file scaled to fit `mw` x `mh` (never enlarged), straight ARGB, with its size.
+unsafe fn fitted(path: &str, mw: i32, mh: i32) -> Option<(Vec<u32>, i32, i32)> {
     let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
-    let wp = wide(&path_of(id).to_string_lossy());
+    let wp = wide(path);
     let dec = f.CreateDecoderFromFilename(PCWSTR(wp.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
     let frame = dec.GetFrame(0).ok()?;
     let (mut w, mut h) = (0u32, 0u32);
@@ -628,42 +700,26 @@ pub unsafe fn drag_out(hwnd: HWND, id: u64) {
     let _ = SHDoDragDrop(Some(hwnd), &data, None, windows::Win32::System::Ole::DROPEFFECT_COPY);
 }
 
-/// Add edited pixels as a new image (the editor's "Save as new").
-pub fn add_pixels(px: Vec<u8>, w: u32, h: u32) {
-    add(px, w, h, false);
-}
-
-/// Replace a stored image with edited pixels (the editor's "Overwrite"); its "last edited" time
-/// is now.
+/// Replace a stored image with edited pixels; its "last edited" time is now.
 pub unsafe fn overwrite(id: u64, px: &[u8], w: u32, h: u32) -> bool {
-    if save_png(&path_of(id), px, w, h).is_err() {
+    // written beside it first: a failure halfway leaves the picture that was there
+    let tmp = dir().join(format!("{id}.new"));
+    let done = save_png(&tmp, px, w, h).map_err(|e| e.to_string()).and_then(|_| std::fs::rename(&tmp, path_of(id)).map_err(|e| e.to_string()));
+    if let Err(e) = done {
+        log(&format!("ezimage: {id} not saved ({e})"));
+        let _ = std::fs::remove_file(&tmp);
         return false;
     }
+    crate::ezgallery::forget_thumb(id);
     let hash = fnv(px);
     if let Ok(mut g) = ITEMS.lock() {
-        if let Some(it) = g.iter_mut().find(|i| i.id == id) {
-            it.w = w;
-            it.h = h;
-            it.hash = hash;
+        match g.iter_mut().find(|i| i.id == id) {
+            Some(it) => (it.w, it.h, it.hash) = (w, h, hash),
+            // it was deleted while it was being edited: the edited one is kept
+            None => g.push(Item { id, w, h, hash, pinned: false, snip: false }),
         }
         save_index(&g);
     }
     changed();
     true
-}
-
-/// Save edited pixels as a new file in Pictures\AWM (no prompt). Returns the path.
-pub unsafe fn save_to_pictures(px: &[u8], w: u32, h: u32) -> Option<PathBuf> {
-    let base = std::env::var("USERPROFILE").unwrap_or_else(|_| ".".into());
-    let dir = PathBuf::from(base).join("Pictures").join("AWM");
-    let _ = std::fs::create_dir_all(&dir);
-    let st = windows::Win32::System::SystemInformation::GetLocalTime();
-    let stem = format!("EZ Image {:04}-{:02}-{:02} {:02}{:02}{:02}", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
-    let mut dst = dir.join(format!("{stem}.png"));
-    let mut n = 2;
-    while dst.exists() {
-        dst = dir.join(format!("{stem} ({n}).png"));
-        n += 1;
-    }
-    save_png(&dst, px, w, h).ok().map(|_| dst)
 }

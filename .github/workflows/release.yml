@@ -9,6 +9,9 @@ on:
   # also runnable by hand from the Actions tab (builds and keeps the exe as an artifact)
   workflow_dispatch:
 
+env:
+  RUST_VERSION: "1.100.1"
+
 permissions:
   contents: write
 
@@ -24,11 +27,12 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v6
 
-      # the GNU toolchain for Windows brings its own MinGW linker, so nothing else is needed
+      # exactly this Rust, which also brings the linker (see .cargo/config.toml): the same exe as
+      # a build on a developer's PC. relaunch.ps1 checks that the PC has this version too
       - name: Install Rust (windows-gnu)
         run: |
-          rustup toolchain install stable-x86_64-pc-windows-gnu --profile minimal
-          rustup default stable-x86_64-pc-windows-gnu
+          rustup toolchain install ${{ env.RUST_VERSION }}-x86_64-pc-windows-gnu --profile minimal
+          rustup default ${{ env.RUST_VERSION }}-x86_64-pc-windows-gnu
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -37,7 +41,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
 
       - name: Check the tag matches Cargo.toml
         if: github.event_name == 'push'
@@ -45,6 +49,9 @@ jobs:
         run: |
           $v = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
           if ("${{ github.ref_name }}" -ne "v$v") { throw "tag ${{ github.ref_name }} does not match Cargo.toml version $v" }
+
+      - name: Test
+        run: cargo test --locked
 
       - name: Build
         run: cargo build --release --locked

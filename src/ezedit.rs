@@ -1,8 +1,13 @@
 //! EZ Image's editor: a crop box with handles on the picture's edges (applied only when
-//! copying or saving), pen, rectangle, line and pixelate in a few colours with a size slider, rotate, undo/redo, copy, and "Save as new" / "Overwrite".
+//! saving), pen, rectangle, line and pixelate in a range of colours with a size slider, rotate,
+//! undo/redo and save. Clicking anywhere outside it saves and closes it; its X closes it without
+//! saving, and so does Esc (pressed twice when there are edits). It is a window like any app's:
+//! it can be minimised (to its icon on the taskbar) and maximised.
 //!
-//! The image is edited at full resolution; the window shows it scaled to fit. Strokes are
-//! previewed while dragging and drawn into the image when the mouse is let go.
+//! The image is edited at full resolution; the window shows it scaled to fit, and the wheel
+//! zooms (middle button or Space + drag moves it, Ctrl+0 fits it again). Strokes are previewed
+//! while dragging and drawn into the image when the mouse is let go; they may run past the
+//! image's edges, and only what is inside is kept.
 use std::cell::RefCell;
 
 use windows::core::{w, PCWSTR};
@@ -22,9 +27,24 @@ const TEXT: Col = c(236, 236, 236);
 const DIM: Col = c(150, 150, 150);
 const RED: Col = c(196, 66, 58);
 
-const COLORS: [Col; 6] = [c(255, 255, 255), c(20, 20, 20), c(235, 70, 60), c(250, 200, 40), c(60, 190, 90), c(50, 130, 240)];
-/// Stroke widths on screen (dip); in the image they are this divided by the view scale.
-const SIZE_MIN: f32 = 2.0;
+/// Shown as two rows.
+const COLORS: [Col; 16] = [
+    c(255, 255, 255), c(235, 70, 60), c(245, 140, 40), c(250, 205, 40), c(60, 190, 90), c(45, 190, 210), c(50, 130, 240), c(150, 90, 230),
+    c(20, 20, 20), c(130, 130, 130), c(145, 30, 35), c(140, 88, 50), c(245, 210, 170), c(25, 105, 55), c(28, 58, 150), c(240, 110, 180),
+];
+const COLOR_COLS: usize = 8;
+/// A picture of a few big pixels: what the pixelate button and its size sample show.
+const MOSAIC: [Col; 16] = [
+    c(120, 185, 235), c(150, 205, 245), c(245, 235, 190), c(135, 195, 240),
+    c(95, 150, 200), c(235, 180, 150), c(215, 150, 120), c(105, 165, 215),
+    c(70, 120, 85), c(200, 130, 105), c(240, 190, 160), c(85, 145, 95),
+    c(45, 90, 60), c(60, 75, 130), c(75, 95, 155), c(55, 105, 70),
+];
+/// Zoom: up to this many screen pixels per image pixel, and down to this much of the fitted size.
+const ZOOM_MAX: f32 = 16.0;
+const ZOOM_MIN: f32 = 0.5;
+/// Stroke widths in image pixels, however far the view is zoomed.
+const SIZE_MIN: f32 = 3.0;
 const SIZE_MAX: f32 = 28.0;
 /// Pixelate block sizes (image px) per size setting.
 const BLOCK_MIN: f32 = 4.0;
@@ -33,13 +53,14 @@ const BLOCK_MAX: f32 = 48.0;
 const PEN: &str = "M7 14c-1.66 0-3 1.34-3 3 0 1.31-1.16 2-2 2 .92 1.22 2.49 2 4 2 2.21 0 4-1.79 4-4 0-1.66-1.34-3-3-3zm13.71-9.37l-1.34-1.34c-.39-.39-1.02-.39-1.41 0L9 12.25 11.75 15l8.96-8.96c.39-.39.39-1.02 0-1.41z";
 const RECT_I: &str = "M18 4H6c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H6V6h12v12z";
 const LINE_I: &str = "M3.7 21.7L2.3 20.3 20.3 2.3l1.4 1.4z";
-const GRID: &str = "M20 2H4c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V4c0-1.1-.9-2-2-2zM8 20H4v-4h4v4zm0-6H4v-4h4v4zm0-6H4V4h4v4zm6 12h-4v-4h4v4zm0-6h-4v-4h4v4zm0-6h-4V4h4v4zm6 12h-4v-4h4v4zm0-6h-4v-4h4v4zm0-6h-4V4h4v4z";
 const ROTATE: &str = "M15.55 5.55L11 1v3.07C7.06 4.56 4 7.92 4 12s3.05 7.44 7 7.93v-2.02c-2.84-.48-5-2.94-5-5.91s2.16-5.43 5-5.91V10l4.55-4.45zM19.93 11c-.17-1.39-.72-2.73-1.62-3.89l-1.42 1.42c.54.75.88 1.6 1.02 2.47h2.02zM13 17.9v2.02c1.39-.17 2.74-.71 3.9-1.61l-1.44-1.44c-.75.54-1.59.89-2.46 1.03zm3.89-2.42l1.42 1.41c.9-1.16 1.45-2.5 1.62-3.89h-2.02c-.14.87-.48 1.72-1.02 2.48z";
 const UNDO: &str = "M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62c1.39-1.16 3.16-1.88 5.12-1.88 3.54 0 6.55 2.31 7.6 5.5l2.37-.78C21.08 11.03 17.15 8 12.5 8z";
 const REDO: &str = "M18.4 10.6C16.55 8.99 14.15 8 11.5 8c-4.65 0-8.58 3.03-9.96 7.22L3.9 16c1.05-3.19 4.05-5.5 7.6-5.5 1.95 0 3.73.72 5.12 1.88L13 16h9V7l-3.6 3.6z";
-const COPY: &str = "M16 1H4c-1.1 0-2 .9-2 2v14h2V3h12V1zm3 4H8c-1.1 0-2 .9-2 2v14c0 1.1.9 2 2 2h11c1.1 0 2-.9 2-2V7c0-1.1-.9-2-2-2zm0 16H8V7h11v14z";
+const MIN: &str = "M5 11h14v2H5z";
+const MAX: &str = "M5 5v14h14V5H5zm12 12H7V7h10v10z";
+const RESTORE: &str = "M8 4v4H4v12h12v-4h4V4H8zm6 14H6v-8h8v8zm4-4h-2V8h-6V6h8v8z";
 const CLOSE: &str = "M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z";
-const CHECK: &str = "M9 16.17L4.83 12l-1.42 1.41L9 19 21 7l-1.41-1.41z";
+const SAVE: &str = "M17 3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V7l-4-4zm-5 16c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3zm3-10H5V5h10v4z";
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Tool {
@@ -57,9 +78,11 @@ enum Btn {
     Size,
     Undo,
     Redo,
-    Copy,
-    SaveNew,
-    Overwrite,
+    Save,
+    Copy, // Ctrl+C
+    Esc,
+    Min,
+    Max,
     Close,
 }
 
@@ -111,14 +134,24 @@ struct Ed {
     undo: Vec<Step>,
     redo: Vec<Step>,
     tool: Tool,
+    /// the last tool that draws in a colour: picking a colour goes back to it from pixelate
+    shape: Tool,
     color: usize,
+    /// 1 = fitted to the window
+    zoom: f32,
+    /// the image point in the middle of the canvas area (used while the image is bigger than it)
+    center: (f32, f32),
+    /// moving the zoomed image: where the mouse went down, and the centre then
+    pan: Option<((i32, i32), (f32, f32))>,
     /// the size slider, 0..1: stroke width, or the pixelate block size
     size: f32,
+    /// the slider for the other kind of tool: strokes and pixelate each keep their own size
+    /// (strokes start at the thinnest, which would leave pixelated text readable)
+    other_size: f32,
     slider_drag: bool,
-    /// the image as shown: scaled to fit the canvas area
+    /// the part of the image that is in view, as shown, and the view it was made for
     disp: Vec<u32>,
-    dw: i32,
-    dh: i32,
+    disp_for: (R, R),
     dirty_disp: bool,
     /// bumped whenever the shown picture is rebuilt
     gen: u64,
@@ -133,6 +166,10 @@ struct Ed {
     /// edits since the last save (closing then needs a second click)
     unsaved: bool,
     close_armed: Option<f64>,
+    /// maximised: where the window goes back to
+    restore: Option<RECT>,
+    /// on its way to the taskbar: losing the focus then is not a click somewhere else
+    minimizing: bool,
     font: isize,
     font_small: isize,
     tracking: bool,
@@ -151,23 +188,78 @@ fn pad(s: f64) -> i32 {
     (14.0 * s) as i32
 }
 fn tb_h(s: f64) -> i32 {
-    (44.0 * s) as i32
+    (46.0 * s) as i32
+}
+/// The strip along the top, with the window's own buttons.
+fn top_h(s: f64) -> i32 {
+    (34.0 * s) as i32
+}
+/// The editor opens at most this high (dip); maximised it fills the screen.
+const HEIGHT_MAX: f64 = 800.0;
+fn cut(a: R, b: R) -> R {
+    R { l: a.l.max(b.l), t: a.t.max(b.t), r: a.r.min(b.r), b: a.b.min(b.b) }
+}
+fn within(r: &R, x: i32, y: i32) -> bool {
+    x >= r.l && x < r.r && y >= r.t && y < r.b
 }
 
 /// The canvas area inside a w x h editor window.
 fn area(w: i32, h: i32, s: f64) -> R {
     let p = pad(s);
-    R { l: p, t: p, r: w - p, b: h - p - tb_h(s) - p / 2 }
+    R { l: p, t: top_h(s), r: w - p, b: h - p - tb_h(s) - p / 2 }
 }
 
-/// Where the image is drawn, and its scale (never above 1:1).
+/// The scale that fits the image in the canvas area (never above 1:1).
+fn fit(e: &Ed, a: R) -> f32 {
+    (a.w() as f32 / e.img.w as f32).min(a.h() as f32 / e.img.h as f32).min(1.0)
+}
+
+/// Zoomed in, there is empty space around the image to move into: with it, it is this many times
+/// its size, and always enough to get a corner to the middle of the canvas area.
+const ROOM: f32 = 2.0;
+
+/// Where the image is drawn (zoomed in, that can be past the canvas area), and its scale.
 fn view(e: &Ed, w: i32, h: i32) -> (R, f32) {
     let a = area(w, h, e.scale);
-    let k = (a.w() as f32 / e.img.w as f32).min(a.h() as f32 / e.img.h as f32).min(1.0);
+    let k = fit(e, a) * e.zoom;
     let (dw, dh) = (((e.img.w as f32 * k).round() as i32).max(1), ((e.img.h as f32 * k).round() as i32).max(1));
-    let l = a.l + (a.w() - dw) / 2;
-    let t = a.t + (a.h() - dh) / 2;
+    let place = |lo: i32, hi: i32, d: i32, c: f32| {
+        let v = hi - lo;
+        if e.zoom <= 1.0 {
+            lo + (v - d) / 2
+        } else {
+            // (some of the image stays in sight)
+            let room = ((d as f32 * (ROOM - 1.0) / 2.0) as i32).min(v - (28.0 * e.scale) as i32).max(v / 2 + 1);
+            (((lo + hi) as f32 / 2.0 - c * k).round() as i32).clamp(hi - d - room, lo + room)
+        }
+    };
+    let (l, t) = (place(a.l, a.r, dw, e.center.0), place(a.t, a.b, dh, e.center.1));
     (R { l, t, r: l + dw, b: t + dh }, k)
+}
+
+/// Zoom to `to` times the fitted size, keeping the image point under (x, y) where it is.
+fn zoom_at(e: &mut Ed, w: i32, h: i32, x: i32, y: i32, to: f32) {
+    let a = area(w, h, e.scale);
+    let (vr, k) = view(e, w, h);
+    let p = ((x - vr.l) as f32 / k, (y - vr.t) as f32 / k);
+    let k0 = fit(e, a);
+    let to = if (to - 1.0).abs() < 0.03 { 1.0 } else { to };
+    e.zoom = to.clamp(ZOOM_MIN, (ZOOM_MAX / k0).max(1.0));
+    let k = k0 * e.zoom;
+    e.center = (p.0 + ((a.l + a.r) as f32 / 2.0 - x as f32) / k, p.1 + ((a.t + a.b) as f32 / 2.0 - y as f32) / k);
+    settle(e, w, h);
+}
+
+/// Keep the centre at what is really in the middle, so moving on from an edge has no slack.
+fn settle(e: &mut Ed, w: i32, h: i32) {
+    let a = area(w, h, e.scale);
+    let (vr, k) = view(e, w, h);
+    e.center = (((a.l + a.r) as f32 / 2.0 - vr.l as f32) / k, ((a.t + a.b) as f32 / 2.0 - vr.t as f32) / k);
+}
+
+fn unzoom(e: &mut Ed) {
+    e.zoom = 1.0;
+    e.center = (e.img.w as f32 / 2.0, e.img.h as f32 / 2.0);
 }
 
 /// The toolbar's buttons in a w x h window.
@@ -180,41 +272,113 @@ fn toolbar(w: i32, h: i32, s: f64) -> Vec<(R, Btn)> {
     let mut v = Vec::new();
     let mut x = p;
     let cell = |x: i32, wd: i32| R { l: x, t: t + (bh - b) / 2, r: x + wd, b: t + (bh - b) / 2 + b };
-    for tool in [Tool::Pen, Tool::Rect, Tool::Line, Tool::Pixel] {
+    for tool in [Tool::Pen, Tool::Rect, Tool::Line] {
         v.push((cell(x, b), Btn::Tool(tool)));
         x += b;
     }
     x += gap;
-    v.push((cell(x, b), Btn::Rotate));
-    x += b + gap;
-    let sw = (26.0 * s) as i32;
-    for i in 0..COLORS.len() {
-        v.push((cell(x, sw), Btn::Color(i)));
-        x += sw;
+    for btn in [Btn::Rotate, Btn::Undo, Btn::Redo] {
+        v.push((cell(x, b), btn));
+        x += b;
     }
     x += gap;
+    // the colours, two rows close together, and pixelate next to them: it is what goes on the
+    // picture instead of a colour
+    let sw = (22.0 * s) as i32;
+    for i in 0..COLORS.len() {
+        let (cx, cy) = (x + (i % COLOR_COLS) as i32 * sw, t + (bh - 2 * sw) / 2 + (i / COLOR_COLS) as i32 * sw);
+        v.push((R { l: cx, t: cy, r: cx + sw, b: cy + sw }, Btn::Color(i)));
+    }
+    x += COLOR_COLS as i32 * sw + gap / 2;
+    v.push((cell(x, b), Btn::Tool(Tool::Pixel)));
+    x += b + gap;
     v.push((cell(x, (120.0 * s) as i32), Btn::Size));
-    // right side, right to left
-    let mut rx = w - p;
-    rx -= b;
-    v.push((cell(rx, b), Btn::Close));
-    rx -= gap;
-    let tw = (92.0 * s) as i32;
-    rx -= tw;
-    v.push((cell(rx, tw), Btn::Overwrite));
-    rx -= tw;
-    v.push((cell(rx, tw), Btn::SaveNew));
-    rx -= gap + b;
-    v.push((cell(rx, b), Btn::Copy));
-    rx -= gap + b;
-    v.push((cell(rx, b), Btn::Redo));
-    rx -= b;
-    v.push((cell(rx, b), Btn::Undo));
+    v.push((cell(w - p - b, b), Btn::Save));
+    // the window's own, top right, with close in the corner as in any window
+    let bw = (46.0 * s) as i32;
+    for (i, btn) in [Btn::Close, Btn::Max, Btn::Min].into_iter().enumerate() {
+        let r = w - i as i32 * bw;
+        v.push((R { l: r - bw, t: 0, r, b: top_h(s) - (4.0 * s) as i32 }, btn));
+    }
     v
 }
 
-/// Open an image from the gallery in the editor.
+/// A click on a taskbar, which never takes the focus: it is outside the editor, unless it is on
+/// the editor's own icon (`on` is the window clicked). Minimised, it stays as it is.
+pub unsafe fn bar_clicked(on: Option<isize>) {
+    let h = ED.with(|e| e.try_borrow().ok().and_then(|e| e.as_ref().map(|e| e.hwnd)));
+    if h.is_some_and(|h| on != Some(h.0 as isize) && !IsIconic(h).as_bool()) {
+        leave();
+    }
+}
+
+/// Fill the screen (without the taskbar), or go back.
+unsafe fn toggle_max(hwnd: HWND) {
+    let mut wr = RECT::default();
+    let _ = GetWindowRect(hwnd, &mut wr);
+    let mons = monitors();
+    let work = mons.get(best_monitor(&mons, R { l: wr.left, t: wr.top, r: wr.right, b: wr.bottom })).map(|m| m.work.rect()).unwrap_or(wr);
+    let to = ED.with(|e| {
+        let mut b = e.borrow_mut();
+        let e = b.as_mut()?;
+        Some(match e.restore.take() {
+            Some(r) => r,
+            None => {
+                e.restore = Some(wr);
+                work
+            }
+        })
+    });
+    if let Some(r) = to {
+        popfx::moved(hwnd, (r.left, r.top));
+        let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        kick(hwnd);
+    }
+}
+
+unsafe fn minimize(hwnd: HWND) {
+    ED.with(|e| {
+        if let Some(e) = e.borrow_mut().as_mut() {
+            e.minimizing = true;
+        }
+    });
+    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+}
+
+/// Save the edits (if there are any) and close. False when they could not be saved: it then
+/// stays open.
+pub unsafe fn leave() -> bool {
+    let done = ED.with(|e| {
+        let mut b = e.try_borrow_mut().ok()?;
+        let e = b.as_mut().filter(|e| !popfx::closing(e.hwnd))?;
+        Some((e.hwnd, !e.unsaved || save(e)))
+    });
+    match done {
+        Some((h, true)) => popfx::dismiss(h),
+        Some((h, false)) => {
+            SetTimer(Some(h), 1, 30, None);
+            kick(h);
+            return false;
+        }
+        None => {}
+    }
+    true
+}
+
+/// AWM is quitting: save the edits, with no closing animation to wait for.
+pub unsafe fn quitting() {
+    ED.with(|e| {
+        if let Some(e) = e.borrow_mut().as_mut().filter(|e| e.unsaved && !popfx::closing(e.hwnd)) {
+            save(e);
+        }
+    });
+}
+
+/// Open an image from the gallery in the editor (what was in there is saved first).
 pub unsafe fn open(id: u64) {
+    if !leave() {
+        return;
+    }
     let Some((bytes, iw, ih)) = ezimage::load_file(&ezimage::path_of(id).to_string_lossy()) else { return };
     let px: Vec<u32> = bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
     open_img(id, px, iw, ih);
@@ -247,53 +411,62 @@ unsafe fn open_img(id: u64, px: Vec<u32>, iw: u32, ih: u32) {
     // as big as the image needs (up to most of the screen), never narrower than the toolbar
     let (p, bh) = (pad(scale), tb_h(scale));
     let maxw = (mon.w() as f64 * 0.88) as i32 - 2 * p;
-    let maxh = (mon.h() as f64 * 0.86) as i32 - 2 * p - bh - p / 2;
+    let chrome = top_h(scale) + bh + p + p / 2;
+    let maxh = (mon.h() as f64 * 0.86).min(HEIGHT_MAX * scale) as i32 - chrome;
     let k = (maxw as f32 / iw as f32).min(maxh as f32 / ih as f32).min(1.0);
-    let toolbar_w = (980.0 * scale) as i32;
+    let toolbar_w = (900.0 * scale) as i32;
     let w = ((iw as f32 * k) as i32 + 2 * p).max(toolbar_w).min(mon.w());
-    let h = ((ih as f32 * k) as i32 + 2 * p + bh + p / 2).max((260.0 * scale) as i32);
+    let h = ((ih as f32 * k) as i32 + chrome).max((440.0 * scale) as i32);
     let (x, y) = (mon.l + (mon.w() - w) / 2, mon.t + (mon.h() - h) / 2);
     let hinst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
-    let Ok(hwnd) = CreateWindowExW(if id == 0 { WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST } else { WS_EX_TOOLWINDOW | WS_EX_LAYERED }, w!("AWMEzEdit"), w!("EZ Image editor"), WS_POPUP, x, y, w, h, None, None, Some(hinst), None) else {
+    let Ok(hwnd) = CreateWindowExW(if id == 0 { WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_TOPMOST } else { WS_EX_APPWINDOW | WS_EX_LAYERED }, w!("AWMEzEdit"), w!("EZ Image editor"), WS_POPUP, x, y, w, h, None, None, Some(hinst), None) else {
         return;
     };
     if id != 0 {
         let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
     }
-    ED.with(|e| {
-        *e.borrow_mut() = Some(Ed {
-            hwnd,
-            id,
-            scale,
-            img: Img { px, w: iw as i32, h: ih as i32 },
-            crop: R { l: 0, t: 0, r: iw as i32, b: ih as i32 },
-            crop_drag: None,
-            undo: Vec::new(),
-            redo: Vec::new(),
-            tool: Tool::Pen,
-            color: 2,
-            size: 0.2,
-            slider_drag: false,
-            disp: Vec::new(),
-            dw: 0,
-            dh: 0,
-            dirty_disp: true,
-            gen: 0,
-            base: Vec::new(),
-            base_key: 0,
-            drag: Vec::new(),
-            hot: None,
-            done: None,
-            unsaved: false,
-            close_armed: None,
-            font: make_font((13.0 * scale) as i32, 600),
-            font_small: make_font((12.0 * scale) as i32, 400),
-            tracking: false,
-        })
-    });
+    ED.with(|e| *e.borrow_mut() = Some(new_ed(hwnd, id, scale, Img { px, w: iw as i32, h: ih as i32 })));
     popfx::bloom(hwnd, (x, y), (w as f32 / 2.0, h as f32 / 2.0));
     let _ = ShowWindow(hwnd, SW_SHOW);
     let _ = SetForegroundWindow(hwnd);
+}
+
+unsafe fn new_ed(hwnd: HWND, id: u64, scale: f64, img: Img) -> Ed {
+    Ed {
+        hwnd,
+        id,
+        scale,
+        crop: full(&img),
+        zoom: 1.0,
+        center: (img.w as f32 / 2.0, img.h as f32 / 2.0),
+        pan: None,
+        img,
+        crop_drag: None,
+        undo: Vec::new(),
+        redo: Vec::new(),
+        tool: Tool::Pen,
+        shape: Tool::Pen,
+        color: 1,
+        size: 0.0,
+        other_size: 0.2,
+        slider_drag: false,
+        disp: Vec::new(),
+        disp_for: (R::default(), R::default()),
+        dirty_disp: true,
+        gen: 0,
+        base: Vec::new(),
+        base_key: 0,
+        drag: Vec::new(),
+        hot: None,
+        done: None,
+        unsaved: false,
+        close_armed: None,
+        restore: None,
+        minimizing: false,
+        font: make_font((13.0 * scale) as i32, 600),
+        font_small: make_font((12.0 * scale) as i32, 400),
+        tracking: false,
+    }
 }
 
 // ---------- drawing into the image ----------
@@ -420,14 +593,57 @@ fn rotate(img: &Img) -> Img {
     Img { px, w: h, h: w }
 }
 
-/// Area-averaged copy of the image at `k` (k <= 1).
-fn scaled(img: &Img, dw: i32, dh: i32) -> Vec<u32> {
+/// The part `vis` of the image drawn over the rectangle `vr`: averaged when that is smaller than
+/// the image, sharp pixels (with smooth seams at uneven scales) when it is bigger.
+fn shown(img: &Img, vr: R, vis: R) -> Vec<u32> {
+    let (dw, dh) = (vis.w().max(0), vis.h().max(0));
     let mut out = vec![0u32; (dw * dh) as usize];
-    let (fx, fy) = (img.w as f32 / dw as f32, img.h as f32 / dh as f32);
+    let (fx, fy) = (img.w as f32 / vr.w() as f32, img.h as f32 / vr.h() as f32);
+    if fx < 1.0 || fy < 1.0 {
+        // a shown pixel covers at most two image pixels each way: which, and how much of the second
+        let spans = |from: i32, n: i32, f: f32, max: i32| -> Vec<(i32, i32, f32)> {
+            (from..from + n)
+                .map(|i| {
+                    let (s0, s1) = (i as f32 * f, (i + 1) as f32 * f);
+                    let a = (s0 as i32).min(max - 1);
+                    let b = (s1 as i32).min(max - 1);
+                    (a, b, if b > a { ((s1 - b as f32) / f).clamp(0.0, 1.0) } else { 0.0 })
+                })
+                .collect()
+        };
+        let xs = spans(vis.l - vr.l, dw, fx, img.w);
+        for (y, (ya, yb, yf)) in spans(vis.t - vr.t, dh, fy, img.h).into_iter().enumerate() {
+            for (x, (xa, xb, xf)) in xs.iter().copied().enumerate() {
+                let at = |x: i32, y: i32| img.px[(y * img.w + x) as usize];
+                out[y * dw as usize + x] = if xf < 0.004 && yf < 0.004 {
+                    at(xa, ya)
+                } else {
+                    let mut s = [0f32; 4];
+                    for (p, q) in [(at(xa, ya), (1.0 - xf) * (1.0 - yf)), (at(xb, ya), xf * (1.0 - yf)), (at(xa, yb), (1.0 - xf) * yf), (at(xb, yb), xf * yf)] {
+                        let a = (p >> 24) as f32 * q;
+                        s[0] += a;
+                        for (i, sh) in [16u32, 8, 0].into_iter().enumerate() {
+                            s[i + 1] += ((p >> sh) & 255) as f32 * a;
+                        }
+                    }
+                    if s[0] < 0.5 {
+                        0
+                    } else {
+                        let ch = |i: usize| (s[i] / s[0]).round().min(255.0) as u32;
+                        (s[0].round().min(255.0) as u32) << 24 | ch(1) << 16 | ch(2) << 8 | ch(3)
+                    }
+                };
+            }
+        }
+        return out;
+    }
+    let (ox, oy) = (vis.l - vr.l, vis.t - vr.t);
     for y in 0..dh {
-        let (y0, y1) = ((y as f32 * fy) as i32, (((y + 1) as f32 * fy) as i32).max(y as i32 * 0 + (y as f32 * fy) as i32 + 1).min(img.h));
+        let y0 = (((y + oy) as f32 * fy) as i32).min(img.h - 1);
+        let y1 = (((y + oy + 1) as f32 * fy) as i32).max(y0 + 1).min(img.h);
         for x in 0..dw {
-            let (x0, x1) = ((x as f32 * fx) as i32, (((x + 1) as f32 * fx) as i32).max((x as f32 * fx) as i32 + 1).min(img.w));
+            let x0 = (((x + ox) as f32 * fx) as i32).min(img.w - 1);
+            let x1 = (((x + ox + 1) as f32 * fx) as i32).max(x0 + 1).min(img.w);
             // sample at most 4x4 source pixels per shown pixel: enough to keep it smooth
             let sx = ((x1 - x0) / 4).max(1);
             let sy = ((y1 - y0) / 4).max(1);
@@ -457,7 +673,7 @@ fn scaled(img: &Img, dw: i32, dh: i32) -> Vec<u32> {
 
 // ---------- the window ----------
 
-/// Stroke width on screen (dip) from the size slider.
+/// Stroke width (image px) from the size slider.
 fn width(e: &Ed) -> f32 {
     SIZE_MIN + e.size * (SIZE_MAX - SIZE_MIN)
 }
@@ -613,7 +829,7 @@ fn grab_cursor(g: Grab) -> PCWSTR {
     }
 }
 
-fn commit_drag(e: &mut Ed, k: f32) {
+fn commit_drag(e: &mut Ed) {
     let pts = std::mem::take(&mut e.drag);
     if pts.len() < 2 {
         return;
@@ -621,7 +837,7 @@ fn commit_drag(e: &mut Ed, k: f32) {
     let (a, b) = (pts[0], *pts.last().unwrap());
     let r = R { l: a.0.min(b.0).round() as i32, t: a.1.min(b.1).round() as i32, r: a.0.max(b.0).round() as i32, b: a.1.max(b.1).round() as i32 };
     let col = COLORS[e.color];
-    let rad = (width(e) * e.scale as f32 / 2.0 / k).max(0.6);
+    let rad = width(e) / 2.0;
     match e.tool {
         Tool::Pixel => {
             let block = block(e);
@@ -660,14 +876,39 @@ fn commit_drag(e: &mut Ed, k: f32) {
     }
 }
 
+/// Switch to a tool.
+fn take(e: &mut Ed, t: Tool) {
+    if (t == Tool::Pixel) != (e.tool == Tool::Pixel) {
+        std::mem::swap(&mut e.size, &mut e.other_size);
+    }
+    e.tool = t;
+    if t != Tool::Pixel {
+        e.shape = t;
+    }
+}
+
+/// Put the edited picture in the gallery in place of the one that was opened, and on the
+/// clipboard, ready to paste.
+unsafe fn save(e: &mut Ed) -> bool {
+    if e.id != 0 {
+        let o = output(e);
+        let bytes = o.bytes();
+        if !ezimage::overwrite(e.id, &bytes, o.w as u32, o.h as u32) {
+            e.done = Some((Btn::Save, now_ms()));
+            return false;
+        }
+        ezimage::copy_pixels(&bytes, o.w as u32, o.h as u32);
+    }
+    e.unsaved = false; // (the test picture has no file)
+    true
+}
+
 unsafe fn press(e: &mut Ed, b: Btn) {
     match b {
-        Btn::Tool(t) => e.tool = t,
+        Btn::Tool(t) => take(e, t),
         Btn::Color(i) => {
             e.color = i;
-            if e.tool == Tool::Pixel {
-                e.tool = Tool::Pen;
-            }
+            take(e, e.shape);
         }
         Btn::Size => {}
         Btn::Rotate => {
@@ -675,6 +916,7 @@ unsafe fn press(e: &mut Ed, b: Btn) {
             let (h, c) = (e.img.h, e.crop);
             edit(e, |img| Some(rotate(img)));
             e.crop = R { l: h - c.b, t: c.l, r: h - c.t, b: c.r };
+            e.center = (h as f32 - e.center.1, e.center.0);
         }
         Btn::Undo => {
             if let Some(s) = e.undo.pop() {
@@ -695,38 +937,19 @@ unsafe fn press(e: &mut Ed, b: Btn) {
             ezimage::copy_pixels(&o.bytes(), o.w as u32, o.h as u32);
             e.done = Some((b, now_ms()));
         }
-        Btn::SaveNew => {
-            let o = output(e);
-            let bytes = o.bytes();
-            if ezimage::save_to_pictures(&bytes, o.w as u32, o.h as u32).is_some() {
-                ezimage::copy_pixels(&bytes, o.w as u32, o.h as u32); // saved and ready to paste
-                ezimage::add_pixels(bytes, o.w as u32, o.h as u32);
-                e.done = Some((b, now_ms()));
-                e.unsaved = false;
+        Btn::Save => {
+            if !popfx::closing(e.hwnd) && save(e) {
+                popfx::dismiss(e.hwnd);
             }
         }
-        Btn::Overwrite => {
-            if e.id == 0 {
-                return; // the test picture has no file
-            }
-            let o = output(e);
-            if ezimage::overwrite(e.id, &o.bytes(), o.w as u32, o.h as u32) {
-                ezimage::copy_pixels(&o.bytes(), o.w as u32, o.h as u32); // saved and ready to paste
-                crate::ezgallery::forget_thumb(e.id);
-                e.done = Some((b, now_ms()));
-                // the editor now holds what was saved (undo still brings the rest back)
-                if e.crop != full(&e.img) {
-                    let old = std::mem::replace(&mut e.img, o);
-                    let crop = e.crop;
-                    record(e, Step { img: Some(old), crop });
-                    e.crop = full(&e.img);
-                    e.dirty_disp = true;
-                }
-                e.unsaved = false;
-            }
-        }
+        Btn::Min | Btn::Max => {} // (the window procedure does these: they move the window)
         Btn::Close => {
-            // unsaved edits: the first click asks (the button turns red), the second closes
+            if !popfx::closing(e.hwnd) {
+                popfx::dismiss(e.hwnd);
+            }
+        }
+        Btn::Esc => {
+            // unsaved edits: the first Esc asks, the second closes
             let armed = e.close_armed.map(|t| now_ms() - t < 2500.0).unwrap_or(false);
             if e.unsaved && !armed {
                 e.close_armed = Some(now_ms());
@@ -738,16 +961,42 @@ unsafe fn press(e: &mut Ed, b: Btn) {
 }
 
 unsafe fn paint(e: &mut Ed) {
+    if IsIconic(e.hwnd).as_bool() {
+        return; // nothing to see, and it has no size now
+    }
     let mut rc = RECT::default();
     let _ = GetClientRect(e.hwnd, &mut rc);
-    let (w, h) = (rc.right, rc.bottom);
+    let mut back = render(e, rc.right, rc.bottom);
+    popfx::present(e.hwnd, &back, e.scale);
+    back.free();
+}
+
+/// A few big pixels filling `r`, `bs` across.
+fn mosaic(cv: &crate::canvas::Canvas, r: R, bs: i32) {
+    let bs = bs.max(1);
+    let (mut y, mut j) = (r.t, 0);
+    while y < r.b {
+        let (mut x, mut i) = (r.l, 0);
+        while x < r.r {
+            cv.fill(cut(R { l: x, t: y, r: x + bs, b: y + bs }, r), MOSAIC[(j % 4) * 4 + i % 4]);
+            x += bs;
+            i += 1;
+        }
+        y += bs;
+        j += 1;
+    }
+}
+
+unsafe fn render(e: &mut Ed, w: i32, h: i32) -> Back {
     let s = e.scale;
     let sf = s as f32;
     let (vr, k) = view(e, w, h);
-    if e.dirty_disp || e.dw != vr.w() || e.dh != vr.h() {
-        e.disp = scaled(&e.img, vr.w(), vr.h());
+    let a = area(w, h, s);
+    let vis = cut(vr, a);
+    if e.dirty_disp || e.disp_for != (vr, vis) {
+        e.disp = shown(&e.img, vr, vis);
         // see-through parts over a light checkerboard, worked out once (not every frame)
-        let dw = vr.w();
+        let dw = vis.w();
         for (i, p) in e.disp.iter_mut().enumerate() {
             let (x, y) = (i as i32 % dw, i as i32 / dw);
             let pa = *p >> 24;
@@ -760,8 +1009,7 @@ unsafe fn paint(e: &mut Ed) {
                 *p = mix(16) | mix(8) | mix(0);
             }
         }
-        e.dw = vr.w();
-        e.dh = vr.h();
+        e.disp_for = (vr, vis);
         e.dirty_disp = false;
         e.gen += 1;
     }
@@ -777,27 +1025,29 @@ unsafe fn paint(e: &mut Ed) {
         use std::hash::{Hash, Hasher};
         let mut hs = std::collections::hash_map::DefaultHasher::new();
         let done = e.done.filter(|(_, t)| now - t < 900.0).map(|(b, _)| b);
-        (w, h, e.gen, e.hot, e.tool, e.color, e.size.to_bits(), e.slider_drag, done, close_armed, e.undo.is_empty(), e.redo.is_empty()).hash(&mut hs);
+        (w, h, e.gen, e.hot, e.tool, e.color, e.size.to_bits(), e.slider_drag, done, (close_armed, e.restore.is_some()), e.undo.is_empty(), e.redo.is_empty()).hash(&mut hs);
         hs.finish()
     };
     if key != e.base_key || e.base.len() != (w * h) as usize {
-    cv.fill(R { l: 0, t: 0, r: w, b: h }, BG);
-    let a = area(w, h, s);
+    // a line around the window, so it stands out from whatever dark thing is behind it
+    let bw = ((1.5 * sf).round() as i32).max(1);
+    cv.fill(R { l: 0, t: 0, r: w, b: h }, EDGE);
+    cv.rrect(R { l: bw, t: bw, r: w - bw, b: h - bw }, popfx::RADIUS as f32 * sf - bw as f32, BG, 1.0);
     cv.rrect(a, 6.0 * sf, WELL, 1.0);
     // the image (transparent parts show a light checkerboard)
     {
         let px = back.px_mut();
-        for y in 0..e.dh {
-            let i = ((vr.t + y) * w + vr.l) as usize;
-            let s = (y * e.dw) as usize;
-            px[i..i + e.dw as usize].copy_from_slice(&e.disp[s..s + e.dw as usize]);
+        let dw = vis.w().max(0) as usize;
+        for y in 0..vis.h().max(0) {
+            let i = ((vis.t + y) * w + vis.l) as usize;
+            let s = y as usize * dw;
+            px[i..i + dw].copy_from_slice(&e.disp[s..s + dw]);
         }
     }
     // toolbar
     for (r, b) in &tb {
         let (cx, cy) = ((r.l + r.r) as f32 / 2.0, (r.t + r.b) as f32 / 2.0);
         let hot = e.hot == Some(*b);
-        let done = matches!(e.done, Some((d, t)) if d == *b && now - t < 900.0);
         let isz = 18.0 * sf;
         let rad = 6.0 * sf;
         let sel = match b {
@@ -808,14 +1058,27 @@ unsafe fn paint(e: &mut Ed) {
             Btn::Color(i) => {
                 // square swatches; every one has a light outline so black shows on the dark bar
                 let half = |v: f32| R { l: (cx - v).round() as i32, t: (cy - v).round() as i32, r: (cx + v).round() as i32, b: (cy + v).round() as i32 };
-                let on = *i == e.color;
-                let sz = if on || hot { 8.5 * sf } else { 7.5 * sf };
+                let on = *i == e.color && e.tool != Tool::Pixel;
+                let sz = if on { 8.0 * sf } else if hot { 10.5 * sf } else { 9.5 * sf };
                 if on {
-                    cv.rrect(half(sz + 3.0 * sf), 5.0 * sf, c(255, 255, 255), 0.95);
-                    cv.rrect(half(sz + 1.5 * sf), 4.0 * sf, BG, 1.0);
+                    cv.rrect(half(11.0 * sf), 5.0 * sf, c(255, 255, 255), 1.0);
+                    cv.rrect(half(9.0 * sf), 4.0 * sf, BG, 1.0);
+                } else {
+                    cv.rrect(half(sz), 4.0 * sf, c(120, 120, 120), 1.0);
                 }
-                cv.rrect(half(sz), 3.0 * sf, c(120, 120, 120), 1.0);
-                cv.rrect(half(sz - 1.0 * sf), 2.5 * sf, COLORS[*i], 1.0);
+                cv.rrect(half(if on { sz } else { sz - sf }), 3.0 * sf, COLORS[*i], 1.0);
+            }
+            Btn::Tool(Tool::Pixel) => {
+                if sel {
+                    cv.rrect(*r, rad, c(255, 255, 255), 1.0);
+                    let m = (2.0 * sf).round() as i32;
+                    cv.rrect(R { l: r.l + m, t: r.t + m, r: r.r - m, b: r.b - m }, rad - m as f32, BG, 1.0);
+                } else if hot {
+                    cv.rrect(*r, rad, c(255, 255, 255), 0.12);
+                }
+                let bs = (6.5 * sf).round() as i32;
+                let (l, t) = (cx.round() as i32 - 2 * bs, cy.round() as i32 - 2 * bs);
+                mosaic(&cv, R { l, t, r: l + 4 * bs, b: t + 4 * bs }, bs);
             }
             Btn::Size => {
                 // a slider: the track, the filled part, the knob, and the size it gives at the end
@@ -828,35 +1091,35 @@ unsafe fn paint(e: &mut Ed) {
                 cv.rrect(track(x0, kx), th / 2.0, c(255, 255, 255), 0.85);
                 let kr = if hot || e.slider_drag { 7.5 * sf } else { 6.5 * sf };
                 cv.disc(kx, cy, kr, c(255, 255, 255), 1.0);
-                if e.slider_drag {
-                    // the stroke it will give, just above the knob
-                    let d = (width(e) * sf / 2.0).max(1.0);
-                    if e.tool == Tool::Pixel {
-                        let bs = (block(e) as f32 * sf * 0.5).min(20.0 * sf);
-                        let rr = R { l: (kx - bs / 2.0) as i32, t: (r.t as f32 - bs - 6.0 * sf) as i32, r: (kx + bs / 2.0) as i32, b: (r.t as f32 - 6.0 * sf) as i32 };
-                        cv.rrect(rr, 2.0 * sf, c(255, 255, 255), 0.9);
-                    } else {
-                        cv.disc(kx, r.t as f32 - d - 6.0 * sf, d, COLORS[e.color], 1.0);
-                    }
+                // the stroke it gives, as big as at 100%, beside the slider: clear of the picture
+                // and the crop box
+                let sx = r.r as f32 + SAMPLE * sf / 2.0;
+                if e.tool == Tool::Pixel {
+                    let m = 14.0 * sf;
+                    let rr = R { l: (sx - m) as i32, t: (cy - m) as i32, r: (sx + m) as i32, b: (cy + m) as i32 };
+                    mosaic(&cv, rr, lerp(3.0 * sf, 14.0 * sf, e.size).round() as i32);
+                } else {
+                    let d = width(e) / 2.0;
+                    cv.disc(sx, cy, d + sf, c(120, 120, 120), 1.0);
+                    cv.disc(sx, cy, d, COLORS[e.color], 1.0);
                 }
             }
-            Btn::SaveNew | Btn::Overwrite => {
-                // one pill for the pair, split in the middle
-                let first = *b == Btn::SaveNew;
-                let pill = R { l: if first { r.l } else { r.l - 1 }, t: r.t, r: if first { r.r + 1 } else { r.r }, b: r.b };
-                cv.rrect(pill, rad, c(255, 255, 255), if hot { 0.16 } else { 0.09 });
-                if first {
-                    cv.fill(R { l: r.r - 2, t: r.t, r: r.r + 1, b: r.b }, c(56, 56, 56));
-                    cv.fill(R { l: r.r, t: r.t + (6.0 * sf) as i32, r: r.r + 1, b: r.b - (6.0 * sf) as i32 }, c(90, 90, 90));
-                } else {
-                    cv.fill(R { l: r.l - 1, t: r.t, r: r.l + 2, b: r.b }, c(56, 56, 56));
+            Btn::Min | Btn::Max | Btn::Close => {
+                if hot {
+                    let (col, al) = if *b == Btn::Close { (RED, 1.0) } else { (c(255, 255, 255), 0.12) };
+                    cv.rrect(*r, 0.0, col, al); // (the window's round corner cuts it)
                 }
-                let label = if done { "Saved" } else if first { "Save as new" } else { "Overwrite" };
-                text(back.dc, e.font_small, label, *r, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+                let icon = match b {
+                    Btn::Min => MIN,
+                    Btn::Max if e.restore.is_some() => RESTORE,
+                    Btn::Max => MAX,
+                    _ => CLOSE,
+                };
+                cv.path_icon(icon, cx, cy, 16.0 * sf, TEXT, 1.0);
             }
             _ => {
-                if *b == Btn::Close && close_armed {
-                    cv.rrect(*r, rad, RED, 0.9);
+                if *b == Btn::Save {
+                    cv.rrect(*r, rad, c(255, 255, 255), if hot { 0.24 } else { 0.14 });
                 } else if sel {
                     cv.rrect(*r, rad, c(255, 255, 255), 0.16);
                 } else if hot {
@@ -867,20 +1130,14 @@ unsafe fn paint(e: &mut Ed) {
                     Btn::Redo => e.redo.is_empty(),
                     _ => false,
                 };
-                let icon = if done {
-                    CHECK
-                } else {
-                    match b {
-                        Btn::Tool(Tool::Pen) => PEN,
-                        Btn::Tool(Tool::Rect) => RECT_I,
-                        Btn::Tool(Tool::Line) => LINE_I,
-                        Btn::Tool(Tool::Pixel) => GRID,
-                        Btn::Rotate => ROTATE,
-                        Btn::Undo => UNDO,
-                        Btn::Redo => REDO,
-                        Btn::Copy => COPY,
-                        _ => CLOSE,
-                    }
+                let icon = match b {
+                    Btn::Tool(Tool::Pen) => PEN,
+                    Btn::Tool(Tool::Rect) => RECT_I,
+                    Btn::Tool(Tool::Line) => LINE_I,
+                    Btn::Rotate => ROTATE,
+                    Btn::Undo => UNDO,
+                    Btn::Redo => REDO,
+                    _ => SAVE,
                 };
                 cv.path_icon(icon, cx, cy, isz, if off { c(100, 100, 100) } else { TEXT }, 1.0);
             }
@@ -896,7 +1153,7 @@ unsafe fn paint(e: &mut Ed) {
     if e.drag.len() >= 2 {
         let to = |p: (f32, f32)| (vr.l as f32 + p.0 * k, vr.t as f32 + p.1 * k);
         let col = COLORS[e.color];
-        let lw = width(e) * sf;
+        let lw = width(e) * k;
         let (a0, b0) = (to(e.drag[0]), to(*e.drag.last().unwrap()));
         let (l, t, r, b) = (a0.0.min(b0.0), a0.1.min(b0.1), a0.0.max(b0.0), a0.1.max(b0.1));
         match e.tool {
@@ -919,6 +1176,15 @@ unsafe fn paint(e: &mut Ed) {
                 }
             }
             }
+        // only what lands on the picture stays: everything around it is put back
+        let px = back.px_mut();
+        for y in 0..h {
+            let row = (y * w) as usize..((y + 1) * w) as usize;
+            let (l, r) = if y >= vis.t && y < vis.b { (vis.l.max(0) as usize, vis.r.max(vis.l).max(0) as usize) } else { (0, 0) };
+            let (dst, src) = (&mut px[row.clone()], &e.base[row]);
+            dst[..l].copy_from_slice(&src[..l]);
+            dst[r..].copy_from_slice(&src[r..]);
+        }
     }
     // the crop: what is left out goes dark, and the box has handles on its corners and edges.
     // All straight, so it is plain rectangle fills: cheap enough for every mouse move
@@ -927,7 +1193,7 @@ unsafe fn paint(e: &mut Ed) {
         let (li, ti, ri, bi) = (l.round() as i32, t.round() as i32, r.round() as i32, b.round() as i32);
         let px = back.px_mut();
         for rr in [R { l: vr.l, t: vr.t, r: vr.r, b: ti }, R { l: vr.l, t: bi, r: vr.r, b: vr.b }, R { l: vr.l, t: ti, r: li, b: bi }, R { l: ri, t: ti, r: vr.r, b: bi }] {
-            shade(px, w, h, rr, 0, 102); // 40% of the colour left
+            shade(px, w, h, cut(rr, a), 0, 102); // 40% of the colour left
         }
         let white = c(255, 255, 255);
         if e.crop_drag.is_some() {
@@ -935,13 +1201,13 @@ unsafe fn paint(e: &mut Ed) {
             for i in 1..3 {
                 let fx = li + (ri - li) * i / 3;
                 let fy = ti + (bi - ti) * i / 3;
-                shade(px, w, h, R { l: fx, t: ti, r: fx + 1, b: bi }, white, 90);
-                shade(px, w, h, R { l: li, t: fy, r: ri, b: fy + 1 }, white, 90);
+                shade(px, w, h, cut(R { l: fx, t: ti, r: fx + 1, b: bi }, a), white, 90);
+                shade(px, w, h, cut(R { l: li, t: fy, r: ri, b: fy + 1 }, a), white, 90);
             }
         }
         let bw = ((1.5 * sf).round() as i32).max(1);
         for rr in [R { l: li, t: ti, r: ri, b: ti + bw }, R { l: li, t: bi - bw, r: ri, b: bi }, R { l: li, t: ti, r: li + bw, b: bi }, R { l: ri - bw, t: ti, r: ri, b: bi }] {
-            shade(px, w, h, rr, white, 245);
+            shade(px, w, h, cut(rr, a), white, 245);
         }
         // corner brackets and edge bars, inside the box so they never leave the image
         let (hl, hw) = ((16.0 * sf) as i32, ((4.0 * sf).round() as i32).max(2));
@@ -965,18 +1231,31 @@ unsafe fn paint(e: &mut Ed) {
             bars.push(R { l: ri - hw, t: my - hl / 2, r: ri, b: my + hl / 2 });
         }
         for rr in bars {
-            shade(px, w, h, rr, white, 256);
+            shade(px, w, h, cut(rr, a), white, 256);
         }
     }
-    // the image's size, and what a click on the close button would lose
-    let msg = if close_armed { "Unsaved changes: click again to close".to_string() } else { format!("{} × {}", e.crop.w(), e.crop.h()) };
+    // the image's size and zoom, or what just happened
+    let done = e.done.filter(|(_, t)| now - t < 900.0).map(|(b, _)| b);
+    let msg = if close_armed {
+        "Not saved: Esc again to discard".to_string()
+    } else if done == Some(Btn::Save) {
+        "Could not save".to_string()
+    } else if done == Some(Btn::Copy) {
+        "Copied".to_string()
+    } else { format!("{} × {}  ·  {}%", e.crop.w(), e.crop.h(), (k * 100.0).round()) };
     let last_tool = tb.iter().filter(|(_, b)| *b == Btn::Size).map(|(r, _)| r.r).max().unwrap_or(0);
-    let first_right = tb.iter().filter(|(_, b)| *b == Btn::Undo).map(|(r, _)| r.l).next().unwrap_or(w);
+    let first_right = tb.iter().filter(|(_, b)| *b == Btn::Save).map(|(r, _)| r.l).next().unwrap_or(w);
     let tr = tb.first().map(|(r, _)| *r).unwrap_or_default();
-    text(back.dc, e.font_small, &msg, R { l: last_tool + (12.0 * s) as i32, t: tr.t, r: first_right - (8.0 * s) as i32, b: tr.b }, if close_armed { RED } else { DIM }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    let _ = e.font;
-    popfx::present(e.hwnd, &back, s);
-    back.free();
+    text(back.dc, e.font_small, &msg, R { l: last_tool + (SAMPLE as f64 * s) as i32, t: tr.t, r: first_right - (8.0 * s) as i32, b: tr.b }, if close_armed || done == Some(Btn::Save) { RED } else { DIM }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    back
+}
+
+/// Width of the stroke sample beside the size slider (dip).
+const SAMPLE: f32 = 40.0;
+const EDGE: Col = c(105, 105, 105);
+
+fn lerp(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
 }
 
 unsafe fn kick(hwnd: HWND) {
@@ -1025,6 +1304,22 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             r
         }
+        WM_MOVE | WM_SIZE if IsIconic(hwnd).as_bool() => LRESULT(0),
+        WM_SIZE => {
+            if wp.0 as u32 == SIZE_MAXIMIZED {
+                // the taskbar's menu: maximise it our way, which leaves the taskbar visible
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                if ED.with(|e| e.try_borrow().is_ok_and(|e| e.as_ref().is_some_and(|e| e.restore.is_none()))) {
+                    toggle_max(hwnd);
+                }
+            }
+            kick(hwnd);
+            LRESULT(0)
+        }
+        WM_NCLBUTTONDBLCLK if wp.0 as u32 == HTCAPTION => {
+            toggle_max(hwnd);
+            LRESULT(0)
+        }
         WM_MOVE => {
             let mut wr = RECT::default();
             let _ = GetWindowRect(hwnd, &mut wr);
@@ -1064,9 +1359,14 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if e.slider_drag {
                         e.size = slider_value(e, w, h, x);
                     }
+                    if let Some((from, c0)) = e.pan {
+                        let (_, k) = view(e, w, h);
+                        e.center = (c0.0 - (x - from.0) as f32 / k, c0.1 - (y - from.1) as f32 / k);
+                    }
                     if !e.drag.is_empty() {
+                        // free to leave the picture: what is outside it is cut off
                         let (vr, k) = view(e, w, h);
-                        let mut p = (((x - vr.l) as f32 / k).clamp(0.0, e.img.w as f32), ((y - vr.t) as f32 / k).clamp(0.0, e.img.h as f32));
+                        let mut p = ((x - vr.l) as f32 / k, (y - vr.t) as f32 / k);
                         // Shift: lines keep to the 8 directions (and boxes stay square)
                         if GetKeyState(VK_SHIFT.0 as i32) < 0 && matches!(e.tool, Tool::Line | Tool::Rect | Tool::Pixel) {
                             let o = e.drag[0];
@@ -1074,14 +1374,10 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             if e.tool == Tool::Line {
                                 let ang = (dy.atan2(dx) / std::f32::consts::FRAC_PI_4).round() * std::f32::consts::FRAC_PI_4;
                                 let len = (dx * dx + dy * dy).sqrt();
-                                let (ux, uy) = (ang.cos(), ang.sin());
-                                // as long as it can be inside the picture
-                                let lim = |u: f32, o: f32, max: f32| if u > 1e-4 { (max - o) / u } else if u < -1e-4 { -o / u } else { f32::MAX };
-                                let len = len.min(lim(ux, o.0, e.img.w as f32)).min(lim(uy, o.1, e.img.h as f32));
-                                p = (o.0 + ux * len, o.1 + uy * len);
+                                p = (o.0 + ang.cos() * len, o.1 + ang.sin() * len);
                             } else {
                                 let m = dx.abs().max(dy.abs());
-                                p = ((o.0 + m * dx.signum()).clamp(0.0, e.img.w as f32), (o.1 + m * dy.signum()).clamp(0.0, e.img.h as f32));
+                                p = (o.0 + m * dx.signum(), o.1 + m * dy.signum());
                             }
                         }
                         if e.tool == Tool::Pen {
@@ -1113,7 +1409,7 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             ED.with(|e| {
                 if let Some(e) = e.borrow_mut().as_mut() {
                     let (vr, k) = view(e, w, h);
-                    // drags may start anywhere on the canvas area (clamped to the image)
+                    // drags may start anywhere on the canvas area, also beside the image
                     let a = area(w, h, e.scale);
                     let slider = toolbar(w, h, e.scale).into_iter().find(|(_, b)| *b == Btn::Size).map(|(r, _)| r);
                     if let Some(sr) = slider.filter(|r| x >= r.l && x < r.r && y >= r.t && y < r.b) {
@@ -1121,10 +1417,15 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         e.slider_drag = true;
                         e.size = slider_value(e, w, h, x);
                         SetCapture(hwnd);
-                    } else if x >= a.l && x < a.r && y >= a.t && y < a.b {
-                        let p = (((x - vr.l) as f32 / k).clamp(0.0, e.img.w as f32), ((y - vr.t) as f32 / k).clamp(0.0, e.img.h as f32));
+                    } else if within(&a, x, y) && GetKeyState(VK_SPACE.0 as i32) < 0 {
+                        settle(e, w, h);
+                        e.pan = Some(((x, y), e.center));
+                        SetCapture(hwnd);
+                    } else if within(&a, x, y) {
+                        let p = ((x - vr.l) as f32 / k, (y - vr.t) as f32 / k);
                         // the crop's handles size it; anywhere else draws
                         if let Some(grab) = crop_hit(e, vr, k, x, y) {
+                            let p = (p.0.clamp(0.0, e.img.w as f32), p.1.clamp(0.0, e.img.h as f32));
                             e.crop_drag = Some(CropDrag { grab, from: p, start: e.crop, fresh: false });
                         } else {
                             e.drag = vec![p];
@@ -1135,25 +1436,77 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            let d = ((wp.0 >> 16) & 0xffff) as i16 as f32 / 120.0;
+            let mut p = POINT { x: xy(lp).0, y: xy(lp).1 };
+            let _ = ScreenToClient(hwnd, &mut p);
+            let (w, h) = size();
+            ED.with(|e| {
+                if let Some(e) = e.borrow_mut().as_mut() {
+                    let busy = !e.drag.is_empty() || e.crop_drag.is_some() || e.slider_drag || e.pan.is_some();
+                    if !busy && within(&area(w, h, e.scale), p.x, p.y) {
+                        let to = e.zoom * 1.2f32.powf(d);
+                        zoom_at(e, w, h, p.x, p.y, to);
+                    }
+                }
+            });
+            kick(hwnd);
+            LRESULT(0)
+        }
+        WM_MBUTTONDOWN => {
+            let (x, y) = xy(lp);
+            let (w, h) = size();
+            ED.with(|e| {
+                if let Some(e) = e.borrow_mut().as_mut() {
+                    if e.drag.is_empty() && e.crop_drag.is_none() && !e.slider_drag && within(&area(w, h, e.scale), x, y) {
+                        settle(e, w, h);
+                        e.pan = Some(((x, y), e.center));
+                        SetCapture(hwnd);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_MBUTTONUP => {
+            let (w, h) = size();
+            let panned = ED.with(|e| {
+                e.borrow_mut().as_mut().map(|e| {
+                    settle(e, w, h);
+                    e.pan.take().is_some()
+                })
+            });
+            if panned == Some(true) {
+                let _ = ReleaseCapture();
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONUP => {
             let (x, y) = xy(lp);
             let (w, h) = size();
             let _ = ReleaseCapture();
+            let mut own = None;
             ED.with(|e| {
                 if let Some(e) = e.borrow_mut().as_mut() {
                     if e.slider_drag {
                         e.slider_drag = false;
+                    } else if e.pan.take().is_some() {
+                        settle(e, w, h);
                     } else if e.crop_drag.is_some() {
                         end_crop(e);
                     } else if !e.drag.is_empty() {
-                        let (_, k) = view(e, w, h);
-                        commit_drag(e, k);
+                        commit_drag(e);
                     } else if let Some((_, b)) = toolbar(w, h, e.scale).into_iter().find(|(r, _)| x >= r.l && x < r.r && y >= r.t && y < r.b) {
                         press(e, b);
+                        own = Some(b);
                         SetTimer(Some(hwnd), 1, 30, None);
                     }
                 }
             });
+            match own {
+                Some(Btn::Min) => minimize(hwnd),
+                Some(Btn::Max) => toggle_max(hwnd),
+                _ => {}
+            }
             kick(hwnd);
             LRESULT(0)
         }
@@ -1171,14 +1524,15 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if !e.drag.is_empty() {
                         return Some(IDC_CROSS);
                     }
-                    let (vr, k) = view(e, w, h);
-                    let a = area(w, h, e.scale);
-                    let in_canvas = p.x >= a.l && p.x < a.r && p.y >= a.t && p.y < a.b;
-                    match crop_hit(e, vr, k, p.x, p.y) {
-                        Some(g) => Some(grab_cursor(g)),
-                        None if in_canvas => Some(IDC_CROSS),
-                        None => None,
+                    let in_canvas = within(&area(w, h, e.scale), p.x, p.y);
+                    if e.pan.is_some() || (in_canvas && GetKeyState(VK_SPACE.0 as i32) < 0) {
+                        return Some(IDC_SIZEALL);
                     }
+                    if !in_canvas {
+                        return None; // zoomed in, the picture goes on behind the toolbar
+                    }
+                    let (vr, k) = view(e, w, h);
+                    Some(crop_hit(e, vr, k, p.x, p.y).map(grab_cursor).unwrap_or(IDC_CROSS))
                 })
             });
             match cur {
@@ -1193,13 +1547,22 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
             let key = wp.0 as u16;
+            if ctrl && key == b'0' as u16 {
+                ED.with(|e| {
+                    if let Some(e) = e.borrow_mut().as_mut() {
+                        unzoom(e);
+                    }
+                });
+                kick(hwnd);
+                return LRESULT(0);
+            }
             let btn = match key {
-                k if k == VK_ESCAPE.0 => Some(Btn::Close),
+                k if k == VK_ESCAPE.0 => Some(Btn::Esc),
                 k if ctrl && k == b'Z' as u16 && shift => Some(Btn::Redo),
                 k if ctrl && k == b'Z' as u16 => Some(Btn::Undo),
                 k if ctrl && k == b'Y' as u16 => Some(Btn::Redo),
                 k if ctrl && k == b'C' as u16 => Some(Btn::Copy),
-                k if ctrl && k == b'S' as u16 => Some(Btn::Overwrite),
+                k if ctrl && k == b'S' as u16 => Some(Btn::Save),
                 _ => None,
             };
             if let Some(b) = btn {
@@ -1210,6 +1573,21 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 });
                 SetTimer(Some(hwnd), 1, 30, None);
                 kick(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            // clicked somewhere else (minimising also takes the focus away)
+            if wp.0 & 0xffff != 0 {
+                ED.with(|e| {
+                    if let Ok(mut b) = e.try_borrow_mut() {
+                        if let Some(e) = b.as_mut() {
+                            e.minimizing = false;
+                        }
+                    }
+                });
+            } else if (wp.0 >> 16) & 0xffff == 0 && !IsIconic(hwnd).as_bool() && !ED.with(|e| e.try_borrow().map(|e| e.as_ref().is_some_and(|e| e.minimizing)).unwrap_or(true)) {
+                leave();
             }
             LRESULT(0)
         }
@@ -1227,5 +1605,195 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+#[cfg(test)]
+pub(crate) unsafe fn save_picture(dir: &str, name: &str, b: &Back) {
+    let px: Vec<u8> = b.px().iter().flat_map(|p| (p | 0xFF00_0000).to_le_bytes()).collect();
+    ezimage::save_png(&std::path::Path::new(dir).join(format!("{name}.png")), &px, b.w as u32, b.h as u32).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gradient(w: i32, h: i32) -> Img {
+        Img { px: (0..w * h).map(|i| 0xFF00_0000 | c((i % w * 255 / w) as u32, (i / w * 255 / h) as u32, 160)).collect(), w, h }
+    }
+
+    fn ed(w: i32, h: i32) -> Ed {
+        unsafe { new_ed(HWND::default(), 0, 1.0, gradient(w, h)) }
+    }
+
+    #[test]
+    fn zooming_keeps_the_point_under_the_mouse_and_comes_back_to_fitted() {
+        let mut e = ed(1600, 1000);
+        let (w, h) = (1100, 700);
+        let (fitted, _) = view(&e, w, h);
+        let at = |e: &Ed| {
+            let (v, k) = view(e, w, h);
+            ((600 - v.l) as f32 / k, (300 - v.t) as f32 / k)
+        };
+        let p = at(&e);
+        for _ in 0..8 {
+            let to = e.zoom * 1.2;
+            zoom_at(&mut e, w, h, 600, 300, to);
+            let q = at(&e);
+            assert!((p.0 - q.0).abs() < 2.0 && (p.1 - q.1).abs() < 2.0, "{p:?} {q:?}");
+        }
+        assert!(e.zoom > 4.0);
+        zoom_at(&mut e, w, h, 600, 300, 1000.0);
+        assert!((view(&e, w, h).1 - ZOOM_MAX).abs() < 0.01);
+        zoom_at(&mut e, w, h, 600, 300, 0.0);
+        assert_eq!(e.zoom, ZOOM_MIN);
+        zoom_at(&mut e, w, h, 600, 300, 1.01);
+        assert_eq!((e.zoom, view(&e, w, h).0), (1.0, fitted));
+    }
+
+    #[test]
+    fn every_corner_can_be_brought_to_the_middle_when_zoomed_in() {
+        let (w, h) = (900, 700);
+        for (iw, ih) in [(1600, 1000), (3000, 200), (200, 2000), (60, 40)] {
+            for zoom in [1.2, 2.0, 1000.0] {
+                let mut e = ed(iw, ih);
+                let a = area(w, h, 1.0);
+                let mid = ((a.l + a.r) / 2, (a.t + a.b) / 2);
+                zoom_at(&mut e, w, h, mid.0, mid.1, zoom);
+                for (cx, cy) in [(0, 0), (iw, 0), (0, ih), (iw, ih)] {
+                    e.center = (cx as f32, cy as f32);
+                    settle(&mut e, w, h);
+                    let (v, _) = view(&e, w, h);
+                    let at = (if cx == 0 { v.l } else { v.r }, if cy == 0 { v.t } else { v.b });
+                    assert!((at.0 - mid.0).abs() <= 2 && (at.1 - mid.1).abs() <= 2, "{iw}x{ih} at {zoom}: {at:?}, middle {mid:?}");
+                    // as far as it goes, some of it is still there
+                    e.center = ((cx * 9 - iw * 4) as f32, (cy * 9 - ih * 4) as f32);
+                    settle(&mut e, w, h);
+                    let c = cut(view(&e, w, h).0, a);
+                    assert!(c.w() > 0 && c.h() > 0);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_shown_part_is_the_same_as_that_part_of_the_whole() {
+        let img = gradient(90, 60);
+        for (dw, dh) in [(37, 25), (90, 60), (131, 87), (540, 360)] {
+            let vr = R { l: -20, t: -7, r: dw - 20, b: dh - 7 };
+            let all = shown(&img, vr, vr);
+            let vis = cut(vr, R { l: 0, t: 0, r: 60, b: 40 });
+            let part = shown(&img, vr, vis);
+            for y in 0..vis.h() {
+                for x in 0..vis.w() {
+                    assert_eq!(part[(y * vis.w() + x) as usize], all[((y + 7) * dw + x + 20) as usize]);
+                }
+            }
+        }
+        assert_eq!(shown(&img, full(&img), full(&img)), img.px.iter().map(|p| *p).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_stroke_past_the_edge_is_cut_off_there_not_bent_along_it() {
+        let mut e = ed(100, 100);
+        let before = e.img.px.clone();
+        // out over the left edge at y 20, back in at y 80
+        e.drag = vec![(50.0, 20.0), (-60.0, 20.0), (-60.0, 80.0), (50.0, 80.0)];
+        commit_drag(&mut e);
+        let changed = |x: i32, y: i32| e.img.px[(y * 100 + x) as usize] != before[(y * 100 + x) as usize];
+        assert!(changed(0, 20) && changed(0, 80) && changed(40, 20));
+        assert!(!changed(0, 50) && !changed(3, 40));
+        assert_eq!(e.undo.len(), 1);
+    }
+
+    #[test]
+    fn a_stroke_is_as_wide_in_the_image_at_every_zoom_and_as_it_was_previewed() {
+        let (w, h) = (1100, 700);
+        for zoom in [ZOOM_MIN, 1.0, 4.0] {
+            let mut e = ed(400, 400);
+            e.img.px.fill(0xFF00_0000);
+            e.color = 0;
+            e.size = 1.0;
+            zoom_at(&mut e, w, h, 550, 300, zoom);
+            assert!(cut(view(&e, w, h).0, area(w, h, 1.0)).t < 280);
+            let (v, k) = view(&e, w, h);
+            // down the middle of the view, counted across at half its height
+            let x = ((550 - v.l) as f32 / k).round();
+            e.drag = vec![(x, 0.0), (x, 400.0)];
+            let lit = |px: &[u32], w: i32, y: i32, l: i32, r: i32| (l..r).filter(|x| px[(y * w + x) as usize] & 255 > 127).count() as f32;
+            let mut b = unsafe { render(&mut e, w, h) };
+            let seen = lit(b.px(), w, 280, 550 - 70, 550 + 70);
+            unsafe { b.free() };
+            commit_drag(&mut e);
+            let drawn = lit(&e.img.px, 400, 200, 0, 400);
+            assert!((drawn - SIZE_MAX).abs() <= 1.0, "zoom {zoom}: {drawn} px");
+            assert!((seen - SIZE_MAX * k).abs() <= 2.0, "zoom {zoom}: previewed {seen}");
+        }
+    }
+
+    #[test]
+    fn a_colour_goes_back_to_the_last_drawing_tool_and_its_size() {
+        let mut e = ed(10, 10);
+        assert_eq!(width(&e), 3.0);
+        unsafe {
+            for b in [Btn::Tool(Tool::Line), Btn::Tool(Tool::Pixel), Btn::Tool(Tool::Pixel)] {
+                press(&mut e, b);
+            }
+            assert!(block(&e) > 10);
+            press(&mut e, Btn::Color(9));
+        }
+        assert!(e.tool == Tool::Line && e.color == 9 && width(&e) == 3.0);
+    }
+
+    #[test]
+    fn the_toolbar_fits_and_nothing_in_it_overlaps() {
+        for s in [1.0, 1.25, 1.5, 2.0] {
+            let (w, h) = ((900.0 * s) as i32, (440.0 * s) as i32);
+            let tb = toolbar(w, h, s);
+            for (i, (a, _)) in tb.iter().enumerate() {
+                let ar = area(w, h, s);
+                assert!(a.l >= 0 && a.r <= w && a.t >= 0 && a.b <= h && (a.t >= ar.b || a.b <= ar.t));
+                for (b, _) in &tb[i + 1..] {
+                    let c = cut(*a, *b);
+                    assert!(c.w() <= 0 || c.h() <= 0);
+                }
+            }
+            let end = |b: Btn| tb.iter().find(|x| x.1 == b).unwrap().0;
+            assert!(end(Btn::Save).l - end(Btn::Size).r > ((SAMPLE as f64 + 180.0) * s) as i32);
+            let middle = end(Btn::Size).r;
+            assert_eq!(tb.iter().filter(|x| x.0.l > middle && x.0.t > h / 2).count(), 1);
+            let close = end(Btn::Close);
+            assert!(close.r == w && close.t == 0 && end(Btn::Max).r == close.l && end(Btn::Min).r == end(Btn::Max).l);
+        }
+    }
+
+    /// Not a check but a look: `cargo test -- --ignored pictures` draws the editor to %AWM_PICS%.
+    #[test]
+    #[ignore]
+    fn pictures_of_the_editor() {
+        let Ok(dir) = std::env::var("AWM_PICS") else { return };
+        unsafe {
+            let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+            let (w, h) = (900, 600);
+            let shot = |e: &mut Ed, name: &str| {
+                let mut b = render(e, w, h);
+                save_picture(&dir, name, &b);
+                b.free();
+            };
+            let mut e = ed(640, 400);
+            e.size = 0.6;
+            e.drag = vec![(200.0, 100.0), (-120.0, 120.0), (-120.0, 260.0), (300.0, 280.0)];
+            shot(&mut e, "editor-drawing");
+            commit_drag(&mut e);
+            e.tool = Tool::Pixel;
+            e.size = 1.0;
+            e.crop = R { l: 60, t: 40, r: 500, b: 400 };
+            shot(&mut e, "editor-pixelate");
+            e.drag = vec![(100.0, 60.0), (400.0, 200.0)];
+            commit_drag(&mut e);
+            zoom_at(&mut e, w, h, 380, 260, 4.0);
+            press(&mut e, Btn::Color(15));
+            shot(&mut e, "editor-zoomed");
+        }
     }
 }

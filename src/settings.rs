@@ -37,6 +37,7 @@ enum Key {
     Start,
     EzImage,
     EzFiles,
+    EzEdit,
     EzExpire,
     EzPause,
     Previews,
@@ -69,6 +70,7 @@ const TASKBAR_OPTS: &[Row] = &[
 ];
 const START_OPTS: &[Row] = &[Row { key: Key::Hibernate, title: "Hibernate button", desc: "Next to Sleep in Start (click twice). Turns hibernation on in Windows if needed", needs_taskbar: false }];
 const EZ_OPTS: &[Row] = &[
+    Row { key: Key::EzEdit, title: "Open snips in the editor", desc: "Right after you take one; images you copy only go in the gallery", needs_taskbar: false },
     Row { key: Key::EzFiles, title: "Keep copied image files", desc: "Copying a .png or .jpg in Explorer adds it too", needs_taskbar: false },
     Row { key: Key::EzExpire, title: "Delete after 60 minutes", desc: "Counted from each image's last edit; pinned ones stay", needs_taskbar: false },
     Row { key: Key::EzPause, title: "Pause", desc: "Don't keep copied images for now", needs_taskbar: false },
@@ -112,6 +114,7 @@ fn get(k: Key) -> bool {
         Key::Start => crate::start::ENABLED.load(Ordering::Relaxed),
         Key::EzImage => crate::ezimage::ENABLED.load(Ordering::Relaxed),
         Key::EzFiles => crate::ezimage::FILES.load(Ordering::Relaxed),
+        Key::EzEdit => crate::ezimage::EDIT_SNIPS.load(Ordering::Relaxed),
         Key::EzExpire => crate::ezimage::EXPIRE_MIN.load(Ordering::Relaxed) > 0,
         Key::EzPause => crate::ezimage::PAUSED.load(Ordering::Relaxed),
         Key::Previews => crate::hovercard::PREVIEWS.load(Ordering::Relaxed),
@@ -141,6 +144,10 @@ fn toggle(k: Key) {
         Key::EzFiles => {
             crate::ezimage::FILES.store(on, Ordering::Relaxed);
             config::ini_set("ez_files", b(on));
+        }
+        Key::EzEdit => {
+            crate::ezimage::EDIT_SNIPS.store(on, Ordering::Relaxed);
+            config::ini_set("ez_edit", b(on));
         }
         Key::EzExpire => {
             let m = if on { 60 } else { 0 };

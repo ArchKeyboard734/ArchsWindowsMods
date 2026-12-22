@@ -22,9 +22,29 @@ pub fn awm_off() -> bool {
     OFF.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+const LOG_MAX: u64 = 1 << 20;
+
+/// Write a file in one go: whatever happens halfway (a crash, a full disk), the old contents are
+/// still there.
+pub fn write_whole(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".new");
+    let done = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(data).and_then(|_| f.sync_all()))
+        .and_then(|_| std::fs::rename(&tmp, path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    done
+}
+
 pub fn log(msg: &str) {
     let path = std::env::var("AWM_LOG").ok().or_else(|| LOG_PATH.get().filter(|p| !p.is_empty()).cloned());
     if let Some(path) = path {
+        // it is only for looking into problems: one old file is kept, and the new one starts over
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
+            let _ = std::fs::rename(&path, format!("{path}.old"));
+        }
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(f, "{msg}");
         }

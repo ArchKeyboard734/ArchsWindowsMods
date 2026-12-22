@@ -89,10 +89,13 @@ Grab a window by its title bar, flick, and let go:
 
 - The scissors button on the taskbar snips: click a window to take just that window, or drag out
   an area (Space moves the selection, and edges snap to windows).
-- Every image you copy is kept. Flick off the scissors (or right-click it) for the gallery: copy,
-  edit, download, delete, pin, or drag images into other apps.
-- The editor has crop handles, pen, rectangle, line, pixelate, rotate and undo/redo, then
-  **Save as new** or **Overwrite** (the edited image is copied too).
+- Every image you copy is kept. Flick off the scissors (or right-click it) for the gallery: click
+  an image to edit it, or copy, download, delete, pin, or drag images into other apps.
+- The editor has crop handles, pen, rectangle, line, pixelate, rotate and undo/redo. The save
+  button, or a click anywhere outside the editor, saves the edited image over the one in the
+  gallery (and copies it); its X closes it without saving. Scroll to zoom, drag with the middle
+  button (or Space) to move around, Ctrl+0 to fit the image again.
+- Settings can open every new snip in the editor right away.
 </details>
 
 ## Good to know

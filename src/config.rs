@@ -58,6 +58,8 @@ pub struct Cfg {
     pub ez_image: bool,
     /// EZ Image also keeps copied image files.
     pub ez_files: bool,
+    /// EZ Image opens a new snip in the editor; off out of the box.
+    pub ez_edit: bool,
     /// EZ Image keeps at most this many images.
     pub ez_max: u32,
     /// EZ Image deletes images this many minutes after their last edit; 0 = never.
@@ -108,6 +110,7 @@ impl Default for Cfg {
             progress: true,
             ez_image: true,
             ez_files: true,
+            ez_edit: false,
             ez_max: 128,
             ez_expire_min: 0,
             ez_paused: false,
@@ -163,6 +166,7 @@ impl Cfg {
             "progress" => self.progress = b,
             "ez_image" => self.ez_image = b,
             "ez_files" => self.ez_files = b,
+            "ez_edit" => self.ez_edit = b,
             "ez_paused" => self.ez_paused = b,
             "start_hibernate" => self.start_hibernate = b,
             "admin" => self.admin = b,
@@ -176,15 +180,41 @@ impl Cfg {
     }
 }
 
+/// The ini's text; empty when there is no file yet. An editor may have saved it with a byte order
+/// mark, or not as UTF-8: neither may cost anyone their settings.
+fn read_ini() -> std::io::Result<String> {
+    match std::fs::read(ini_path()) {
+        Ok(b) => {
+            let s = String::from_utf8(b).unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect());
+            Ok(s.strip_prefix('\u{feff}').map(str::to_string).unwrap_or(s))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// One "key = value" line. A comment starts with ; or #, on its own line or after a value, except
+/// where the value is a path: those can have both in them ("C:\C# Tools\...").
+fn parse_line(line: &str) -> Option<(String, &str)> {
+    let line = line.trim();
+    if line.starts_with([';', '#']) {
+        return None;
+    }
+    let (k, v) = line.split_once('=')?;
+    let k = k.trim().to_ascii_lowercase();
+    let v = if matches!(k.as_str(), "pins" | "log") { v } else { v.split([';', '#']).next().unwrap_or("") };
+    Some((k, v.trim()))
+}
+
 pub fn load() -> Cfg {
     let mut c = Cfg::default();
-    if let Ok(text) = std::fs::read_to_string(ini_path()) {
-        for line in text.lines() {
-            let line = line.split([';', '#']).next().unwrap_or("").trim();
-            if let Some((k, v)) = line.split_once('=') {
-                c.apply(&k.trim().to_ascii_lowercase(), v.trim());
+    match read_ini() {
+        Ok(text) => {
+            for (k, v) in text.lines().filter_map(parse_line) {
+                c.apply(&k, v);
             }
         }
+        Err(e) => crate::util::log(&format!("config: could not read the settings ({e})")),
     }
     for (k, v) in std::env::vars() {
         if let Some(name) = k.strip_prefix("AWM_") {
@@ -198,7 +228,21 @@ pub fn load() -> Cfg {
 pub fn ini_set(key: &str, value: &str) {
     let path = ini_path();
     let _ = std::fs::create_dir_all(path.parent().unwrap());
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
+    // a file that is there but can't be read right now must not be replaced by one with a single
+    // setting in it
+    let text = match read_ini() {
+        Ok(t) => t,
+        Err(e) => {
+            crate::util::log(&format!("config: {key} not saved, the settings can't be read ({e})"));
+            return;
+        }
+    };
+    if let Err(e) = crate::util::write_whole(&path, with_key(&text, key, value).as_bytes()) {
+        crate::util::log(&format!("config: {key} not saved ({e})"));
+    }
+}
+
+fn with_key(text: &str, key: &str, value: &str) -> String {
     let mut out: Vec<String> = Vec::new();
     let mut done = false;
     for line in text.lines() {
@@ -213,6 +257,16 @@ pub fn ini_set(key: &str, value: &str) {
     if !done {
         out.push(format!("{key} = {value}"));
     }
-    let _ = std::fs::write(&path, out.join("\n") + "\n");
+    out.join("\n") + "\n"
+}
+
+#[test]
+fn paths_keep_their_special_characters_and_other_lines_are_left_alone() {
+    let pins = r"C:\C# Tools\a;b\My #1 App.exe|D:\x.exe";
+    let text = with_key("# mine\nslow = 2 ; debug\npins = old\n", "pins", pins);
+    assert_eq!(text, format!("# mine\nslow = 2 ; debug\npins = {pins}\n"));
+    let got: Vec<_> = text.lines().filter_map(parse_line).collect();
+    assert_eq!(got, [("slow".to_string(), "2"), ("pins".to_string(), pins)]);
+    assert_eq!(with_key("", "off", "true"), "off = true\n");
 }
 

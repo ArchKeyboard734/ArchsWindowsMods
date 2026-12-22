@@ -71,44 +71,12 @@ struct App {
 
 static APPS: Mutex<Vec<App>> = Mutex::new(Vec::new());
 static LAST_SCAN: Mutex<f64> = Mutex::new(-1.0e12);
+/// Counts the changes to the app list, so an open Start knows to look again.
+static APPS_VER: AtomicUsize = AtomicUsize::new(0);
 
-/// Find the registered AppsFolder target for an executable inside a Windows package.
-/// Package directories contain a version, while the family name is stable across updates.
-pub(crate) fn packaged_target(path: &str) -> Option<String> {
-    let normalized = path.replace('/', "\\");
-    let lower = normalized.to_ascii_lowercase();
-    let marker = "\\windowsapps\\";
-    let start = lower.find(marker)? + marker.len();
-    let folder = normalized[start..].split('\\').next()?;
-    let (name, rest) = folder.split_once('_')?;
-    let publisher = rest.rsplit('_').next()?;
-    if name.is_empty() || publisher.is_empty() || !rest.contains("__") {
-        return None;
-    }
-    let family = format!("{name}_{publisher}!");
-    let apps = APPS.lock().ok()?;
-    let mut matches = apps.iter().filter(|a| {
-        a.store && a.target.strip_prefix("shell:AppsFolder\\")
-            .map(|id| id.to_ascii_lowercase().starts_with(&family.to_ascii_lowercase()))
-            .unwrap_or(false)
-    });
-    let target = matches.next()?.target.clone();
-    matches.next().is_none().then_some(target)
-}
-
-#[test]
-fn packaged_target_survives_app_updates_and_rejects_ambiguous_apps() {
-    let mut apps = APPS.lock().unwrap();
-    let saved = std::mem::take(&mut *apps);
-    add_app(&mut apps, "Example".into(), "shell:AppsFolder\\Example_publisher!App".into(), true, Ico::None, "");
-    drop(apps);
-    let path = r"C:\Program Files\WindowsApps\Example_2.0.0.0_x64__publisher\app\example.exe";
-    assert_eq!(packaged_target(path).as_deref(), Some("shell:AppsFolder\\Example_publisher!App"));
-    let mut apps = APPS.lock().unwrap();
-    add_app(&mut apps, "Other".into(), "shell:AppsFolder\\Example_publisher!Other".into(), true, Ico::None, "");
-    drop(apps);
-    assert!(packaged_target(path).is_none());
-    *APPS.lock().unwrap() = saved;
+/// The name Start lists an app under, by what opens it.
+pub(crate) fn name_of(target: &str) -> Option<String> {
+    APPS.lock().ok()?.iter().find(|a| a.target.eq_ignore_ascii_case(target)).map(|a| a.name.clone())
 }
 
 fn add_app(list: &mut Vec<App>, name: String, target: String, store: bool, icon: Ico, tag: &'static str) {
@@ -321,6 +289,7 @@ fn rescan_local() {
         }
         fresh.sort_by(|a, b| a.lname.cmp(&b.lname));
         *g = fresh;
+        APPS_VER.fetch_add(1, Ordering::SeqCst);
     }
     if let Ok(mut t) = LAST_SCAN.lock() {
         *t = now_ms();
@@ -340,6 +309,7 @@ pub fn preload() {
                 add_app(&mut g, name, target.clone(), true, Ico::Shell(target), "");
             }
             g.sort_by(|a, b| a.lname.cmp(&b.lname));
+            APPS_VER.fetch_add(1, Ordering::SeqCst);
         }
         spawn_icons();
     });
@@ -381,12 +351,13 @@ fn store_apps() -> Vec<(String, String)> {
     found
 }
 
-/// Indices into the app list that match `q`, best matches first.
-fn search(q: &str) -> Vec<usize> {
+/// The apps that match `q`, best matches first. Copies, not places in the app list: that list is
+/// read again in the background, and a place in it would then be another app.
+fn search(q: &str) -> Vec<App> {
     let Ok(apps) = APPS.lock() else { return Vec::new() };
     let q = q.trim().to_lowercase();
     if q.is_empty() {
-        return (0..apps.len()).collect();
+        return apps.clone();
     }
     let spaced = format!(" {q}");
     let first = q.chars().next().unwrap_or(' ');
@@ -417,7 +388,7 @@ fn search(q: &str) -> Vec<usize> {
         hits.push((score, i));
     }
     hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| apps[a.1].lname.cmp(&apps[b.1].lname)));
-    hits.into_iter().map(|(_, i)| i).collect()
+    hits.into_iter().map(|(_, i)| apps[i].clone()).collect()
 }
 
 /// How many typing slips a query of `n` letters may have and still find an app (short queries
@@ -569,7 +540,8 @@ fn package_logo(target: &str) -> Option<String> {
         }
         let _ = RegCloseKey(key);
         // newest version first; a resource-only package has no such app and is passed over
-        for full in names.iter().rev() {
+        names.sort_by_key(|n| std::cmp::Reverse(n.split('_').nth(1).and_then(crate::launcher::version)));
+        for full in &names {
             let pw = wide(&format!("{REPO}\\Packages\\{full}"));
             let mut buf = [0u16; 520];
             let mut len = (buf.len() * 2) as u32;
@@ -785,7 +757,8 @@ struct St {
     undo: Vec<(String, usize)>,
     redo: Vec<(String, usize)>,
     typing: bool, // the last edit was typing (a run of typed letters undoes as one step)
-    results: Vec<usize>,
+    results: Vec<App>,
+    apps_ver: usize, // the app list `results` was made from (see APPS_VER)
     sel: usize,
     first: usize,
     rows_vis: usize,
@@ -1005,6 +978,7 @@ pub unsafe fn open(anchor: R, edge: Edge, scale: f64) {
         undo: Vec::new(),
         redo: Vec::new(),
         typing: false,
+        apps_ver: APPS_VER.load(Ordering::SeqCst),
         results: search(""),
         sel: 0,
         first: 0,
@@ -1253,13 +1227,10 @@ unsafe fn paint(p: &mut St, hdc: HDC) {
         text(dc, p.f_med, "No apps found", R { l: pad, t: list_top, r: p.w - pad, b: list_top + d(40.0) }, DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
     {
-        let guard = APPS.lock().ok();
-        let apps: &[App] = guard.as_deref().map(|v| v.as_slice()).unwrap_or(&[]);
         let cw = (p.w - pad * 2) / cols as i32;
         for k in 0..p.rows_vis {
             let pos = p.first + k;
-            let Some(&ai) = p.results.get(pos) else { break };
-            let Some(app) = apps.get(ai) else { break };
+            let Some(app) = p.results.get(pos) else { break };
             let (col, rw) = ((k % cols) as i32, (k / cols) as i32);
             let l = pad + col * cw;
             let cell = R { l, t: list_top + rw * row_h, r: if col == cols as i32 - 1 { p.w - pad } else { l + cw }, b: list_top + (rw + 1) * row_h };
@@ -1444,19 +1415,28 @@ fn activate(p: &mut St, a: A) -> Option<(A, Option<App>)> {
             }
         }
         A::App(pos) => {
-            let app = p.results.get(pos).and_then(|&i| APPS.lock().ok().and_then(|g| g.get(i).cloned()));
-            Some((a, app))
+            Some((a, p.results.get(pos).cloned()))
         }
         other => Some((other, None)),
     }
 }
 
 fn retype(p: &mut St) {
+    p.apps_ver = APPS_VER.load(Ordering::SeqCst);
     p.results = search(&p.query);
     p.sel = 0;
     p.first = 0;
     p.cur = None;
     p.follow_sel = true;
+}
+
+/// The app list changed while Start is open (something was installed or removed): show it, with
+/// the same app still selected.
+fn relist(p: &mut St) {
+    p.apps_ver = APPS_VER.load(Ordering::SeqCst);
+    let at = p.results.get(p.sel).map(|a| a.target.clone());
+    p.results = search(&p.query);
+    p.sel = at.and_then(|t| p.results.iter().position(|a| a.target == t)).unwrap_or(0);
 }
 
 // ============================================================================
@@ -1490,6 +1470,9 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 if GetForegroundWindow() != hwnd {
                     dismiss_me(hwnd);
                 }
+            } else if with_st(|p| p.apps_ver != APPS_VER.load(Ordering::SeqCst)).unwrap_or(false) {
+                with_st(relist);
+                let _ = InvalidateRect(Some(hwnd), None, false);
             } else if with_st(|p| p.seen != PIX_VER.load(Ordering::SeqCst) || p.armed.is_some()).unwrap_or(false) {
                 // new icons arrived, or a confirm prompt may have expired
                 let _ = InvalidateRect(Some(hwnd), None, false);
@@ -1622,8 +1605,7 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                     13 => return activate(p, A::App(p.sel)),
                     // Ctrl+Shift+Enter (and Ctrl+Enter): run the selected app as administrator
                     10 => {
-                        let app = p.results.get(p.sel).and_then(|&i| APPS.lock().ok().and_then(|g| g.get(i).cloned()));
-                        if let Some(app) = app {
+                        if let Some(app) = p.results.get(p.sel).cloned() {
                             dismiss_me(p.hwnd);
                             launch_admin(&app);
                         }
@@ -1769,9 +1751,7 @@ fn help_text(p: &St, a: A) -> Option<String> {
             A::View(1) => "Show apps in two columns",
             A::View(_) => "Show app icons only",
             A::App(pos) if p.view > 0 => {
-                let ai = *p.results.get(pos)?;
-                let g = APPS.lock().ok()?;
-                let app = g.get(ai)?;
+                let app = p.results.get(pos)?;
                 return Some(if app.tag.is_empty() { app.name.clone() } else { format!("{} ({})", app.name, app.tag) });
             }
             _ => return None,
@@ -2100,15 +2080,10 @@ unsafe fn launch_admin(app: &App) {
 
 /// Opens the right-click menu for the app at result position `pos`.
 unsafe fn app_menu(hwnd: HWND, pos: usize) {
-    let Some((app, scale)) = with_st(|p| {
-        let app = p.results.get(pos).and_then(|&i| APPS.lock().ok().and_then(|g| g.get(i).cloned()));
-        app.map(|a| (a, p.scale))
-    })
-    .flatten() else {
-        return;
-    };
+    let Some((app, scale)) = with_st(|p| p.results.get(pos).cloned().map(|a| (a, p.scale))).flatten() else { return };
     use crate::quick::MenuItem;
-    let exe = app_exe(&app);
+    // what the taskbar pins: the program, or for a Store app its place in the Apps folder
+    let exe = if app.store { Some(app.target.clone()) } else { app_exe(&app) };
     let file = app_file(&app);
     let mut items = vec![MenuItem::new(1, "Open")];
     if !app.store && !app.target.contains("://") {
@@ -2198,7 +2173,9 @@ pub fn appsfolder_icon(aumid: &str) -> isize {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         load_icon(&Ico::Shell(format!("shell:AppsFolder\\{aumid}"))).map(|px| pixels_icon(&px)).unwrap_or(0)
     };
-    MADE.with(|m| m.borrow_mut().insert(aumid.to_string(), h));
+    if h != 0 {
+        MADE.with(|m| m.borrow_mut().insert(aumid.to_string(), h)); // a miss may only be an app being updated
+    }
     h
 }
 
@@ -2206,7 +2183,9 @@ pub fn target_icon(target: &str) -> isize {
     thread_local! { static MADE: RefCell<HashMap<String, isize>> = RefCell::new(HashMap::new()); }
     if let Some(h) = MADE.with(|m| m.borrow().get(target).copied()) { return h; }
     let h = unsafe { load_icon(&Ico::Shell(target.to_string())).map(|px| pixels_icon(&px)).unwrap_or(0) };
-    MADE.with(|m| m.borrow_mut().insert(target.to_string(), h));
+    if h != 0 {
+        MADE.with(|m| m.borrow_mut().insert(target.to_string(), h));
+    }
     h
 }
 

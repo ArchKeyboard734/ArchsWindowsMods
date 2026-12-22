@@ -3,7 +3,6 @@
 //! post the mouse click to the real toolbar so Explorer forwards it exactly like normal.
 //! This works with the native taskbar hidden.
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
 
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::*;
@@ -342,8 +341,4 @@ unsafe fn post_to_button(owner: isize, uid: u32, msgs: &[(u32, usize)]) -> bool 
         }
     }
     false
-}
-
-pub fn _unused() -> usize {
-    size_of::<usize>() + unsafe { zeroed::<usize>() }
 }

@@ -1,4 +1,8 @@
-# Build with the GNU toolchain: put a MinGW-w64 gcc (e.g. WinLibs, `winget install BrechtSanders.WinLibs.POSIX.UCRT`)
-# on PATH before running cargo.
+# The GNU toolchain, linked with the linker and C runtime that come with Rust itself. Whatever
+# MinGW is on PATH (another one on every PC, and on GitHub's) is not used, so a build made here
+# is the same as a released one.
 [build]
 target = "x86_64-pc-windows-gnu"
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-self-contained=yes"]

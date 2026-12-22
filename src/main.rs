@@ -142,6 +142,7 @@ fn main() {
         quick::init(hinst);
         ezimage::ENABLED.store(cfg.ez_image, Ordering::Relaxed);
         ezimage::FILES.store(cfg.ez_files, Ordering::Relaxed);
+        ezimage::EDIT_SNIPS.store(cfg.ez_edit, Ordering::Relaxed);
         ezimage::PAUSED.store(cfg.ez_paused, Ordering::Relaxed);
         ezimage::MAX.store(cfg.ez_max, Ordering::Relaxed);
         ezimage::EXPIRE_MIN.store(cfg.ez_expire_min, Ordering::Relaxed);
@@ -178,6 +179,7 @@ fn main() {
             }
         }
 
+        ezedit::quitting(); // first: nothing after it can lose the edits
         app.abort_flight();
         flick::restore_all_parked();
         traysvc::stop();

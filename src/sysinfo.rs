@@ -428,6 +428,8 @@ pub fn wifi_connect(profile: Option<String>) {
             if r != 0 {
                 crate::util::log(&format!("wifi: {} failed ({r})", if profile.is_some() { "connecting" } else { "disconnecting" }));
             }
+        }
+        if !list.is_null() {
             WlanFreeMemory(list as *const c_void);
         }
         let _ = WlanCloseHandle(h, None);

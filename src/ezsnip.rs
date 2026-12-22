@@ -120,10 +120,8 @@ pub unsafe fn snip() {
     let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
     let (vw, vh) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
     // AWM's own tooltips (the "Snip" one is still flying back) are left out of the picture
-    for cls in [w!("AWMCard"), w!("AWMTip")] {
-        if let Ok(h) = FindWindowW(cls, None) {
-            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
-        }
+    if let Ok(h) = FindWindowW(w!("AWMCard"), None) {
+        let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
     }
     // the screen as it is right now: the snip is of this, whatever moves afterwards
     let sdc = GetDC(None);
@@ -131,6 +129,15 @@ pub unsafe fn snip() {
     let _ = BitBlt(bdc, 0, 0, vw, vh, Some(sdc), vx, vy, SRCCOPY | CAPTUREBLT);
     let (ddc, dbmp, dpx) = dib(sdc, vw, vh);
     ReleaseDC(None, sdc);
+    if bpx.is_null() || dpx.is_null() {
+        // no memory for a picture of the screens
+        crate::util::log("ezsnip: could not copy the screen");
+        for (dc, bmp) in [(bdc, bbmp), (ddc, dbmp)] {
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(bmp.into());
+        }
+        return;
+    }
     let n = (vw * vh * 4) as usize;
     let (src, dst) = (std::slice::from_raw_parts(bpx, n), std::slice::from_raw_parts_mut(dpx, n));
     let k = ((1.0 - DIM) * 256.0) as u32;
@@ -205,6 +212,8 @@ pub unsafe fn snip() {
     // a tick every time the screen refreshes: posted messages go ahead of mouse input, so the
     // animation keeps its pace however fast the mouse moves (timers only fire when idle)
     let gen = GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    // the last snip's ticker may have left a tick pending that never arrived
+    PENDING.store(false, Ordering::Release);
     let hb = base.0 as isize;
     std::thread::spawn(move || unsafe {
         while GEN.load(Ordering::Acquire) == gen {

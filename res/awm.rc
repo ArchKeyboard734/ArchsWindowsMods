@@ -8,8 +8,8 @@
 
 // what Explorer's Properties > Details shows; keep the version in step with Cargo.toml
 1 VERSIONINFO
-FILEVERSION 0,3,0,0
-PRODUCTVERSION 0,3,0,0
+FILEVERSION 0,4,0,0
+PRODUCTVERSION 0,4,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -19,11 +19,11 @@ BEGIN
     BEGIN
       VALUE "CompanyName", "ArchKeyboard734"
       VALUE "FileDescription", "AWM - Arch's Windows Mods"
-      VALUE "FileVersion", "0.3.0"
+      VALUE "FileVersion", "0.4.0"
       VALUE "InternalName", "awm"
       VALUE "OriginalFilename", "awm.exe"
       VALUE "ProductName", "AWM"
-      VALUE "ProductVersion", "0.3.0"
+      VALUE "ProductVersion", "0.4.0"
     END
   END
   BLOCK "VarFileInfo"

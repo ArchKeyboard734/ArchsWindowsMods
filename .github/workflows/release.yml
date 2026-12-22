@@ -1,5 +1,5 @@
 # Pushing a version tag builds awm.exe and publishes it as a release. The tag must match the
-# version in Cargo.toml, e.g. v0.3.0 (keep res/awm.rc and res/awm.manifest in step too).
+# version in Cargo.toml, e.g. v0.3.0 (res/awm.rc, res/awm.manifest and res/awm-icon.o go with it: see build.rs).
 name: Release
 
 on:

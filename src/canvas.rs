@@ -558,9 +558,12 @@ impl Back {
         bmi.bmiHeader.biCompression = BI_RGB.0;
         let mut bits: *mut c_void = std::ptr::null_mut();
         let bmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
+        // Windows had no memory for it: an empty one, so nothing is drawn this time
+        let (w, h) = if bits.is_null() { (0, 0) } else { (w, h) };
+        let bits = if bits.is_null() { std::ptr::NonNull::<u32>::dangling().as_ptr() } else { bits as *mut u32 };
         let dc = CreateCompatibleDC(None);
         let old = SelectObject(dc, bmp.into());
-        Back { dc, bmp, old, w, h, bits: bits as *mut u32 }
+        Back { dc, bmp, old, w, h, bits }
     }
 
     pub fn canvas(&self) -> Canvas {

@@ -77,7 +77,7 @@ const EZ_OPTS: &[Row] = &[
 ];
 const GENERAL: &[Row] = &[
     Row { key: Key::Autostart, title: "Start with Windows", desc: "Open AWM when you sign in", needs_taskbar: false },
-    Row { key: Key::Admin, title: "Run as administrator", desc: "So AWM can handle admin windows like Task Manager", needs_taskbar: false },
+    Row { key: Key::Admin, title: "Run as administrator", desc: "For admin windows like Task Manager. Windows may ask at every start", needs_taskbar: false },
 ];
 
 fn sections() -> [(&'static str, &'static [Row]); 5] {
@@ -590,8 +590,7 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             SET.with(|s| {
                 if let Some(p) = s.borrow().as_ref() {
                     let px: Vec<u8> = p.back.px().iter().flat_map(|&c| [(c & 0xFF) as u8, (c >> 8 & 0xFF) as u8, (c >> 16 & 0xFF) as u8, 255]).collect();
-                    let log = crate::util::LOG_PATH.get().cloned().unwrap_or_default();
-                    if let Some(dir) = std::path::Path::new(&log).parent().filter(|_| !log.is_empty()) {
+                    if let Some(dir) = crate::util::log_path().as_deref().and_then(|log| std::path::Path::new(log).parent()) {
                         let _ = crate::ezimage::save_png(&dir.join("settings-test.png"), &px, p.w as u32, p.h as u32);
                     }
                 }

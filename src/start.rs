@@ -831,7 +831,8 @@ pub fn enable_hibernation() {
             return;
         }
         crate::util::log("start: asking Windows to turn hibernation on");
-        ShellExecuteW(None, w!("runas"), w!("powercfg.exe"), w!("/hibernate on"), PCWSTR::null(), SW_HIDE);
+        let exe = wide(&crate::open::system("powercfg.exe"));
+        ShellExecuteW(None, w!("runas"), PCWSTR(exe.as_ptr()), w!("/hibernate on"), PCWSTR::null(), SW_HIDE);
     }
     HIB_OK.with(|c| c.set((-1e9, false))); // look again soon
 }
@@ -1339,8 +1340,8 @@ unsafe fn paint(p: &mut St, hdc: HDC) {
 // ============================================================================
 //  Actions
 // ============================================================================
-fn run_hidden(exe: &str, args: &[&str]) {
-    let _ = std::process::Command::new(exe).args(args).creation_flags(0x0800_0000).spawn();
+fn shutdown(args: &[&str]) {
+    let _ = std::process::Command::new(crate::open::system("shutdown.exe")).args(args).creation_flags(0x0800_0000).spawn();
 }
 
 unsafe fn launch(app: &App) {
@@ -1366,7 +1367,7 @@ unsafe fn perform(a: A, hwnd: HWND, app: Option<App>) {
         }
         A::Lock => {
             dismiss_me(hwnd);
-            run_hidden("rundll32.exe", &["user32.dll,LockWorkStation"]);
+            let _ = windows::Win32::System::Shutdown::LockWorkStation();
         }
         A::Sleep => {
             dismiss_me(hwnd);
@@ -1378,15 +1379,15 @@ unsafe fn perform(a: A, hwnd: HWND, app: Option<App>) {
         }
         A::SignOut => {
             dismiss_me(hwnd);
-            run_hidden("shutdown.exe", &["/l"]);
+            shutdown(&["/l"]);
         }
         A::Restart => {
             dismiss_me(hwnd);
-            run_hidden("shutdown.exe", &["/r", "/t", "0"]);
+            shutdown(&["/r", "/t", "0"]);
         }
         A::Shutdown => {
             dismiss_me(hwnd);
-            run_hidden("shutdown.exe", &["/s", "/t", "0"]);
+            shutdown(&["/s", "/t", "0"]);
         }
         A::View(_) | A::Search => {}
     }
@@ -1972,11 +1973,9 @@ unsafe fn clip_get(hwnd: HWND) -> Option<String> {
         if ptr.is_null() {
             return None;
         }
-        let mut n = 0;
-        while *ptr.add(n) != 0 {
-            n += 1;
-        }
-        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, n));
+        // never past the end of the data: the program that copied it may have left out the NUL
+        let text = std::slice::from_raw_parts(ptr, GlobalSize(g) / 2);
+        let s = String::from_utf16_lossy(text.split(|c| *c == 0).next().unwrap_or(&[]));
         let _ = GlobalUnlock(g);
         Some(s)
     })();
@@ -2074,8 +2073,7 @@ unsafe fn launch_admin(app: &App) {
         launch(app);
         return;
     }
-    let t = wide(&app.target);
-    ShellExecuteW(None, w!("runas"), PCWSTR(t.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    crate::open::as_admin(&app.target, "");
 }
 
 /// Opens the right-click menu for the app at result position `pos`.
@@ -2113,8 +2111,7 @@ unsafe fn app_menu(hwnd: HWND, pos: usize) {
                         2 => launch_admin(&app),
                         _ => {
                             if let Some(f) = &file {
-                                let args = wide(&format!("/select,\"{f}\""));
-                                ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(args.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+                                crate::open::explorer(&format!("/select,\"{f}\""));
                             }
                         }
                     }

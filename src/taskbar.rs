@@ -3377,8 +3377,8 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                     match cmd {
                         1 => perform(Act::Launch(path.clone()), hwnd),
                         2 => unpin(&path),
-                        3 => shell_run("runas", &path, ""),
-                        4 => shell_run("open", "explorer.exe", &format!("/select,\"{path}\"")),
+                        3 => crate::open::as_admin(&path, ""),
+                        4 => crate::open::explorer(&format!("/select,\"{path}\"")),
                         _ => {}
                     }
                 }),
@@ -3460,7 +3460,7 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                             }
                         }
                         107 => perform(Act::Launch(path.clone()), hwnd),
-                        108 => shell_run("open", "explorer.exe", &format!("/select,\"{path}\"")),
+                        108 => crate::open::explorer(&format!("/select,\"{path}\"")),
                         109 => {
                             for x in &same {
                                 let _ = PostMessageW(Some(HWND(*x as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -3517,7 +3517,7 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                         50 => sysinfo::open_uri("ms-settings:dateandtime"),
                         60..=62 => arrange(mon, (cmd - 60) as u8),
                         63 => win_combo(b'D'),
-                        64 => shell_run("open", "taskmgr.exe", ""),
+                        64 => crate::open::tool("taskmgr.exe", ""),
                         _ => {}
                     }
                 }),
@@ -3561,17 +3561,17 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                     match cmd {
                         1 => sysinfo::open_uri("ms-settings:appsfeatures"),
                         2 => sysinfo::open_uri("ms-settings:powersleep"),
-                        3 => shell_run("open", "eventvwr.msc", ""),
+                        3 => crate::open::tool("eventvwr.msc", ""),
                         4 => sysinfo::open_uri("ms-settings:about"),
-                        5 => shell_run("open", "devmgmt.msc", ""),
-                        6 => shell_run("open", "control.exe", "ncpa.cpl"),
-                        7 => shell_run("open", "diskmgmt.msc", ""),
-                        8 => shell_run("open", "compmgmt.msc", ""),
-                        9 => shell_run("open", "powershell.exe", ""),
-                        10 => shell_run("runas", "powershell.exe", ""),
-                        11 => shell_run("open", "taskmgr.exe", ""),
+                        5 => crate::open::tool("devmgmt.msc", ""),
+                        6 => crate::open::tool("control.exe", "ncpa.cpl"),
+                        7 => crate::open::tool("diskmgmt.msc", ""),
+                        8 => crate::open::tool("compmgmt.msc", ""),
+                        9 => crate::open::tool(POWERSHELL, ""),
+                        10 => crate::open::as_admin(&crate::open::system(POWERSHELL), ""),
+                        11 => crate::open::tool("taskmgr.exe", ""),
                         12 => sysinfo::open_uri("ms-settings:"),
-                        13 => shell_run("open", "explorer.exe", ""),
+                        13 => crate::open::explorer(""),
                         14 => crate::start::open(anchor, edge, scale),
                         15 => win_combo(b'R'),
                         16 => win_combo(b'D'),
@@ -3594,9 +3594,9 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                 items,
                 Box::new(move |cmd| unsafe {
                     match cmd {
-                        1 => shell_run("open", "sndvol.exe", ""),
+                        1 => crate::open::tool("sndvol.exe", ""),
                         2 => sysinfo::open_uri("ms-settings:sound"),
-                        3 => shell_run("open", "control.exe", "mmsys.cpl,,2"),
+                        3 => crate::open::tool("control.exe", "mmsys.cpl,,2"),
                         4 => {
                             sysinfo::toggle_mute();
                             refresh();
@@ -3616,10 +3616,10 @@ unsafe fn perform(act: Act, hwnd: HWND) {
             show_menu(
                 hwnd,
                 items,
-                Box::new(move |cmd| unsafe {
+                Box::new(move |cmd| {
                     match cmd {
                         1 => sysinfo::open_uri("ms-settings:network"),
-                        2 => shell_run("open", "control.exe", "ncpa.cpl"),
+                        2 => crate::open::tool("control.exe", "ncpa.cpl"),
                         3 => sysinfo::open_uri("ms-settings:network-wifi"),
                         _ => {}
                     }
@@ -3775,12 +3775,7 @@ unsafe fn app_pid(w: HWND) -> u32 {
     0
 }
 
-/// ShellExecute with a verb ("open", "runas") on a file, program, .msc/.cpl or URI.
-unsafe fn shell_run(verb: &str, file: &str, args: &str) {
-    let (v, f, a) = (wz(verb), wz(file), wz(args));
-    let ap = if args.is_empty() { PCWSTR::null() } else { PCWSTR(a.as_ptr()) };
-    ShellExecuteW(None, PCWSTR(v.as_ptr()), PCWSTR(f.as_ptr()), ap, PCWSTR::null(), SW_SHOWNORMAL);
-}
+const POWERSHELL: &str = "WindowsPowerShell\\v1.0\\powershell.exe";
 
 /// Presses Win+<key> (marked so our own Windows-key hook lets it through untouched).
 unsafe fn win_combo(vk: u8) {
@@ -4792,6 +4787,14 @@ impl Before {
 pub unsafe fn launch_process(target: &str, exe: Option<&str>, icon: isize) {
     let file = wz(target);
     let before = Before::now();
+    if crate::admin::elevated() {
+        // Explorer starts it, so that it isn't an administrator as well; there is no process to keep
+        crate::open::open(target, "");
+        let previous = LAUNCH_ID.with(|id| id.get());
+        mark_launching_app(exe, icon);
+        before.apply(previous);
+        return;
+    }
     let mut info: SHELLEXECUTEINFOW = zeroed();
     info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -4816,6 +4819,9 @@ pub unsafe fn launch_process(target: &str, exe: Option<&str>, icon: isize) {
 pub unsafe fn launch_store(target: &str, icon: isize) {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
     let Some(id) = target.strip_prefix(APPS_FOLDER) else { return };
+    if crate::admin::elevated() {
+        return launch_process(target, Some(target), icon);
+    }
     let before = Before::now();
     let name = wz(id);
     let pid = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
@@ -4999,7 +5005,7 @@ impl IDropTarget_Impl for BarDrop_Impl {
                     let files = dropped_files(obj);
                     if !files.is_empty() {
                         let args = files.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(" ");
-                        shell_run("open", &exe, &args);
+                        crate::open::open(&exe, &args);
                         mark_launching(&exe);
                         effect = DROPEFFECT_COPY;
                     }

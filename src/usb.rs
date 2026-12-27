@@ -60,7 +60,7 @@ unsafe fn on_usb(letter: char) -> bool {
     if !ok || (got as usize) < size_of::<STORAGE_DEVICE_DESCRIPTOR>() {
         return false;
     }
-    let d = &*(out.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR);
+    let d = (out.as_ptr() as *const STORAGE_DEVICE_DESCRIPTOR).read_unaligned();
     d.BusType == BusTypeUsb
 }
 

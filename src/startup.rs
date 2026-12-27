@@ -6,31 +6,36 @@ use windows::Win32::System::Registry::*;
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const NAME: PCWSTR = w!("AWM");
 
-pub fn is_enabled() -> bool {
-    unsafe {
-        let mut key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, Some(0), KEY_READ, &mut key) != ERROR_SUCCESS {
-            return false;
-        }
-        let r = RegQueryValueExW(key, NAME, None, None, None, None);
-        let _ = RegCloseKey(key);
-        r == ERROR_SUCCESS
-    }
+/// A text in the registry.
+pub fn reg_text(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<String> {
+    let mut buf = [0u16; 1024];
+    let mut len = (buf.len() * 2) as u32;
+    let r = unsafe { RegGetValueW(root, key, name, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)) };
+    (r == ERROR_SUCCESS).then(|| String::from_utf16_lossy(buf.split(|c| *c == 0).next().unwrap_or(&[])))
 }
 
-pub fn set(on: bool) {
+/// A number in the registry.
+pub fn reg_number(root: HKEY, key: PCWSTR, name: PCWSTR) -> Option<u32> {
+    let (mut v, mut len) = (0u32, 4u32);
+    let r = unsafe { RegGetValueW(root, key, name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut u32 as *mut _), Some(&mut len)) };
+    (r == ERROR_SUCCESS).then_some(v)
+}
+
+/// What the entry starts, if there is one.
+fn entry() -> Option<String> {
+    reg_text(HKEY_CURRENT_USER, RUN_KEY, NAME)
+}
+
+fn set_entry(cmd: Option<&str>) {
     unsafe {
         let mut key = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, Some(0), KEY_WRITE, &mut key) != ERROR_SUCCESS {
             return;
         }
-        if on {
-            if let Ok(exe) = std::env::current_exe() {
-                let cmd = format!("\"{}\"", exe.display());
-                let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
-                let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
-                let _ = RegSetValueExW(key, NAME, None, REG_SZ, Some(bytes));
-            }
+        if let Some(cmd) = cmd {
+            let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+            let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
+            let _ = RegSetValueExW(key, NAME, None, REG_SZ, Some(bytes));
         } else {
             let _ = RegDeleteValueW(key, NAME);
         }
@@ -60,10 +65,11 @@ pub fn set_wanted(on: bool) {
 
 /// While AWM is switched off it doesn't start with Windows; switched back on, it does again.
 pub fn sync(off: bool) {
-    // with "Run as administrator", an elevated scheduled task starts AWM in place of the Run entry
-    let on = wanted() && !off && !crate::admin::sync_startup(wanted() && !off);
-    if on || is_enabled() {
-        set(on);
+    let Ok(exe) = std::env::current_exe() else { return };
+    let want = (wanted() && !off).then(|| format!("\"{}\"", exe.display()));
+    // written only when it changes, not at every start
+    if entry() != want {
+        set_entry(want.as_deref());
     }
 }
 

@@ -18,6 +18,7 @@ mod flick;
 mod hovercard;
 mod launcher;
 mod media;
+mod open;
 mod popfx;
 mod progress;
 mod quick;
@@ -45,6 +46,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 fn main() {
+    admin::distrust_junctions();
     // a crash must never leave the user without a taskbar: record it and give the native ones back
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("PANIC: {info}");
@@ -105,11 +107,7 @@ fn main() {
         let _ = timeBeginPeriod(1);
         let cfg = config::load();
         let _ = util::LOG_PATH.set(cfg.log.clone());
-        // "Run as administrator": come back elevated (UAC asks; declined, AWM runs as it is)
         admin::WANTED.store(cfg.admin, Ordering::Relaxed);
-        if admin::elevate_at_launch() {
-            return;
-        }
         util::OFF.store(cfg.off, Ordering::Relaxed); // switched off last time: starts off
         // drag and drop onto the taskbars
         let _ = windows::Win32::System::Ole::OleInitialize(None);
@@ -118,6 +116,10 @@ fn main() {
         hovercard::PREVIEWS.store(cfg.previews, Ordering::Relaxed);
         startup::ensure(cfg.autostart.unwrap_or(true), cfg.off);
         startup::ensure_shortcut();
+        admin::remove_old_task();
+        if admin::elevate_unasked() {
+            return;
+        }
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         flick::ENABLED.store(cfg.flick_enabled, Ordering::Relaxed);
 
@@ -158,6 +160,8 @@ fn main() {
         if cfg.progress && !cfg.off {
             progress::start(); // receives apps' taskbar progress (downloads etc.)
         }
+        // "Run as administrator": come back elevated, if the user lets it
+        admin::ask_at_launch();
         let mut app = flick::App::new(cfg, hinst);
 
         'outer: loop {

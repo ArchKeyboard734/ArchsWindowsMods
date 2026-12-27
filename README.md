@@ -101,7 +101,11 @@ Grab a window by its title bar, flick, and let go:
 ## Good to know
 
 - Settings live in `%APPDATA%\AWM\awm.ini` (`key = value`). Any key can also be set with an
-  environment variable `AWM_<KEY>`. For a debug log, set `AWM_LOG` to a file path.
+  environment variable `AWM_<KEY>`. For a debug log, set `AWM_LOG` to a file path (as administrator
+  it is always `%APPDATA%\AWM\awm.log`).
+- If you turn on "Run as administrator" in Settings, keep `awm.exe` in a folder that only
+  administrators can change, such as `C:\Program Files\AWM`. Otherwise another program could swap
+  it for something else.
 - If AWM ever stops while the Windows taskbar is hidden, run `awm.exe --restore`.
 
 ## Build it yourself

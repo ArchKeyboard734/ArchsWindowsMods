@@ -13,8 +13,6 @@ use windows::Win32::Media::Audio::*;
 use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::NetworkManagement::WiFi::*;
 use windows::Win32::System::Com::*;
-use windows::Win32::UI::Shell::ShellExecuteW;
-use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 #[derive(Clone, Default, PartialEq)]
 pub struct Net {
@@ -70,10 +68,7 @@ fn wide(s: &str) -> Vec<u16> {
 }
 
 pub fn open_uri(uri: &str) {
-    unsafe {
-        let u = wide(uri);
-        ShellExecuteW(None, windows::core::w!("open"), PCWSTR(u.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
-    }
+    crate::open::open(uri, "");
 }
 
 // ============================================================================
@@ -239,7 +234,10 @@ pub fn toggle_mic() {
 //  Network / Bluetooth / VPN worker
 // ============================================================================
 fn mullvad_cli() -> Option<PathBuf> {
-    let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| "C:\\Program Files".into());
+    use windows::core::w;
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    // (not %ProgramFiles%: any program can change that, and AWM runs what it finds here)
+    let pf = crate::startup::reg_text(HKEY_LOCAL_MACHINE, w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion"), w!("ProgramFilesDir")).unwrap_or_else(|| "C:\\Program Files".into());
     for sub in ["Mullvad VPN\\resources\\mullvad.exe", "Mullvad VPN\\mullvad.exe"] {
         let p = PathBuf::from(&pf).join(sub);
         if p.exists() {

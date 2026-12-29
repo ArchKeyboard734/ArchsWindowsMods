@@ -1,7 +1,8 @@
 //! EZ Image: the recent-images store, the clipboard watcher that fills it, and the snip overlay.
 //!
 //! Images live as PNGs in %APPDATA%\AWM\ezimage, with `index.txt` (one line per image:
-//! `id w h hash pinned snip`). An image's "last edited" time is its file's modified time.
+//! `id w h hash pinned snip`). An image's "last edited" time is its file's modified time. One that
+//! was drawn on has a second file: the same picture without the drawings (`under_path`).
 //! Copying an image (or an image file, unless turned off) adds it; a snip adds it and copies it.
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -56,6 +57,31 @@ pub fn dir() -> PathBuf {
 
 pub fn path_of(id: u64) -> PathBuf {
     dir().join(format!("{id}.png"))
+}
+
+/// An image that was drawn on is kept in two layers: its own file has the drawings in it, ready to
+/// use anywhere, and this one is the picture under them, so that they can always be erased. `hash`
+/// is the image's: a layer left behind by something else never goes with it.
+fn under_path(id: u64, hash: u64) -> PathBuf {
+    dir().join(format!("{id}-{hash:x} without drawings.png"))
+}
+
+/// The picture under the drawings of a stored image, when there are any.
+pub unsafe fn load_under(id: u64) -> Option<(Vec<u8>, u32, u32)> {
+    let hash = ITEMS.lock().ok()?.iter().find(|i| i.id == id)?.hash;
+    let p = under_path(id, hash);
+    p.exists().then(|| load_file(&p.to_string_lossy())).flatten()
+}
+
+/// The files there are of an image.
+fn files_of(id: u64, hash: Option<u64>) -> Vec<PathBuf> {
+    [Some(path_of(id)), hash.map(|h| under_path(id, h))].into_iter().flatten().filter(|p| p.exists()).collect()
+}
+
+fn delete(it: &Item) {
+    for f in files_of(it.id, Some(it.hash)) {
+        let _ = std::fs::remove_file(f);
+    }
 }
 
 /// The images, newest first.
@@ -124,7 +150,7 @@ fn prune(v: &mut Vec<Item>) {
             let edited = std::fs::metadata(path_of(it.id)).and_then(|m| m.modified()).unwrap_or(SystemTime::now());
             let keep = it.pinned || edited >= cut;
             if !keep {
-                let _ = std::fs::remove_file(path_of(it.id));
+                delete(it);
             }
             keep
         });
@@ -134,9 +160,7 @@ fn prune(v: &mut Vec<Item>) {
     if loose.len() > max {
         loose.sort();
         let drop: Vec<u64> = loose[..loose.len() - max].to_vec();
-        for id in &drop {
-            let _ = std::fs::remove_file(path_of(*id));
-        }
+        v.iter().filter(|i| drop.contains(&i.id)).for_each(delete);
         v.retain(|i| !drop.contains(&i.id));
     }
 }
@@ -154,6 +178,7 @@ pub(crate) fn add(px: Vec<u8>, w: u32, h: u32, snip: bool) {
         if let Some(old) = dup {
             // already there: bring it to the front under a new id
             let _ = std::fs::rename(path_of(old), path_of(id));
+            let _ = std::fs::rename(under_path(old, hash), under_path(id, hash)); // (if it has one)
             if let Ok(mut g) = ITEMS.lock() {
                 if let Some(it) = g.iter_mut().find(|i| i.id == old) {
                     it.id = id;
@@ -443,17 +468,33 @@ fn an_edited_image_replaces_the_stored_one_even_if_that_was_deleted_meanwhile() 
         save_png(&path_of(7), &[255; 4 * 6], 3, 2).unwrap();
         ITEMS.lock().unwrap().push(Item { id: 7, w: 3, h: 2, hash: 0, pinned: true, snip: true });
         let px = [10, 20, 30, 255, 40, 50, 60, 255];
-        assert!(overwrite(7, &px, 2, 1));
+        assert!(overwrite(7, &px, 2, 1, None));
         let again = load_file(&path_of(7).to_string_lossy()).unwrap();
+        // drawn on: what is under it is kept with it, until nothing is drawn on it any more
+        let files = || std::fs::read_dir(dir()).unwrap().count();
+        let (under, drawn, more) = ([1u8, 2, 3, 0, 5, 6, 7, 255], [9u8; 8], [8u8; 8]);
+        let n = files();
+        assert!(load_under(7).is_none());
+        assert!(overwrite(7, &drawn, 2, 1, Some(&under)));
+        assert_eq!((load_under(7), files()), (Some((under.to_vec(), 2, 1)), n + 1));
+        assert!(overwrite(7, &more, 2, 1, Some(&under)));
+        assert_eq!((load_under(7), files()), (Some((under.to_vec(), 2, 1)), n + 1));
+        assert_eq!(load_file(&path_of(7).to_string_lossy()).unwrap().0, more);
+        // it goes when the image does
+        delete(&items()[0]);
+        assert_eq!(files(), n - 1);
+        assert!(overwrite(7, &more, 2, 1, Some(&under)));
+        assert!(overwrite(7, &px, 2, 1, None));
+        assert!(load_under(7).is_none() && files() == n);
         let kept = items();
         // deleted while the editor has it open
         std::fs::remove_file(path_of(7)).unwrap();
         ITEMS.lock().unwrap().clear();
-        assert!(overwrite(7, &px, 2, 1));
+        assert!(overwrite(7, &px, 2, 1, None));
         let back = (items().len(), path_of(7).is_file());
         // nowhere to write it: says so
         std::fs::remove_dir_all(&root).unwrap();
-        let lost = overwrite(7, &px, 2, 1);
+        let lost = overwrite(7, &px, 2, 1, Some(&px));
         ITEMS.lock().unwrap().clear();
         assert_eq!(again, (px.to_vec(), 2, 1));
         assert_eq!((kept.len(), kept[0].w, kept[0].h, kept[0].pinned), (1, 2, 1, true));
@@ -548,24 +589,30 @@ pub unsafe fn snip() {
 }
 
 
+/// Send files to the Recycle Bin, in one go.
+fn recycle(files: &[PathBuf]) -> bool {
+    // each NUL terminated, and one more at the end, as SHFileOperation wants
+    let mut from: Vec<u16> = files.iter().flat_map(|p| wide(&p.to_string_lossy())).collect();
+    from.push(0);
+    let mut op = windows::Win32::UI::Shell::SHFILEOPSTRUCTW {
+        wFunc: windows::Win32::UI::Shell::FO_DELETE,
+        pFrom: PCWSTR(from.as_ptr()),
+        fFlags: (windows::Win32::UI::Shell::FOF_ALLOWUNDO
+            | windows::Win32::UI::Shell::FOF_NOCONFIRMATION
+            | windows::Win32::UI::Shell::FOF_SILENT
+            | windows::Win32::UI::Shell::FOF_NOERRORUI).0 as u16,
+        ..Default::default()
+    };
+    files.is_empty() || unsafe { windows::Win32::UI::Shell::SHFileOperationW(&mut op) == 0 }
+}
+
 /// Send an image to the Recycle Bin and drop it from the list.
 pub fn remove(id: u64) {
-    let p = path_of(id);
-    unsafe {
-        // double-NUL terminated, as SHFileOperation wants
-        let mut from: Vec<u16> = p.to_string_lossy().encode_utf16().collect();
-        from.extend_from_slice(&[0, 0]);
-        let mut op = windows::Win32::UI::Shell::SHFILEOPSTRUCTW {
-            wFunc: windows::Win32::UI::Shell::FO_DELETE,
-            pFrom: PCWSTR(from.as_ptr()),
-            fFlags: (windows::Win32::UI::Shell::FOF_ALLOWUNDO
-                | windows::Win32::UI::Shell::FOF_NOCONFIRMATION
-                | windows::Win32::UI::Shell::FOF_SILENT
-                | windows::Win32::UI::Shell::FOF_NOERRORUI).0 as u16,
-            ..Default::default()
-        };
-        if windows::Win32::UI::Shell::SHFileOperationW(&mut op) != 0 {
-            let _ = std::fs::remove_file(&p);
+    let hash = ITEMS.lock().ok().and_then(|g| g.iter().find(|i| i.id == id).map(|i| i.hash));
+    let files = files_of(id, hash);
+    if !recycle(&files) {
+        for f in &files {
+            let _ = std::fs::remove_file(f);
         }
     }
     if let Ok(mut g) = ITEMS.lock() {
@@ -659,31 +706,13 @@ pub fn set_pinned(id: u64, on: bool) {
 
 /// Send every image that isn't pinned to the Recycle Bin, in one go.
 pub fn clear_unpinned() {
-    let ids: Vec<u64> = ITEMS.lock().map(|g| g.iter().filter(|i| !i.pinned).map(|i| i.id).collect()).unwrap_or_default();
-    if ids.is_empty() {
+    let gone: Vec<(u64, u64)> = ITEMS.lock().map(|g| g.iter().filter(|i| !i.pinned).map(|i| (i.id, i.hash)).collect()).unwrap_or_default();
+    if gone.is_empty() {
         return;
     }
-    let mut from: Vec<u16> = Vec::new();
-    for id in &ids {
-        from.extend(path_of(*id).to_string_lossy().encode_utf16());
-        from.push(0);
-    }
-    from.push(0);
-    unsafe {
-        let mut op = windows::Win32::UI::Shell::SHFILEOPSTRUCTW {
-            wFunc: windows::Win32::UI::Shell::FO_DELETE,
-            pFrom: PCWSTR(from.as_ptr()),
-            fFlags: (windows::Win32::UI::Shell::FOF_ALLOWUNDO
-                | windows::Win32::UI::Shell::FOF_NOCONFIRMATION
-                | windows::Win32::UI::Shell::FOF_SILENT
-                | windows::Win32::UI::Shell::FOF_NOERRORUI)
-                .0 as u16,
-            ..Default::default()
-        };
-        let _ = windows::Win32::UI::Shell::SHFileOperationW(&mut op);
-    }
+    recycle(&gone.iter().flat_map(|(id, hash)| files_of(*id, Some(*hash))).collect::<Vec<_>>());
     if let Ok(mut g) = ITEMS.lock() {
-        g.retain(|i| !ids.contains(&i.id));
+        g.retain(|i| !gone.iter().any(|(id, _)| *id == i.id));
         save_index(&g);
     }
 }
@@ -700,18 +729,45 @@ pub unsafe fn drag_out(hwnd: HWND, id: u64) {
     let _ = SHDoDragDrop(Some(hwnd), &data, None, windows::Win32::System::Ole::DROPEFFECT_COPY);
 }
 
-/// Replace a stored image with edited pixels; its "last edited" time is now.
-pub unsafe fn overwrite(id: u64, px: &[u8], w: u32, h: u32) -> bool {
+/// Replace a stored image with edited pixels; its "last edited" time is now. `under` is the same
+/// picture without what was drawn on it, when there is something drawn (see `under_path`).
+pub unsafe fn overwrite(id: u64, px: &[u8], w: u32, h: u32, under: Option<&[u8]>) -> bool {
+    let hash = fnv(px);
+    let old = ITEMS.lock().ok().and_then(|g| g.iter().find(|i| i.id == id).map(|i| i.hash));
+    let layer = under_path(id, hash);
     // written beside it first: a failure halfway leaves the picture that was there
-    let tmp = dir().join(format!("{id}.new"));
-    let done = save_png(&tmp, px, w, h).map_err(|e| e.to_string()).and_then(|_| std::fs::rename(&tmp, path_of(id)).map_err(|e| e.to_string()));
+    let (tmp, tmp_under) = (dir().join(format!("{id}.new")), dir().join(format!("{id}.under.new")));
+    let done = std::thread::scope(|s| {
+        // (each takes a while for a big picture: side by side)
+        let second = under.map(|u| {
+            let to = &tmp_under;
+            s.spawn(move || {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                save_png(to, u, w, h).map_err(|e| e.to_string())
+            })
+        });
+        let first = save_png(&tmp, px, w, h).map_err(|e| e.to_string());
+        let second = second.map_or(Ok(()), |t| t.join().unwrap_or_else(|_| Err("stopped halfway".into())));
+        first.and(second)
+    });
+    // the layer goes first, under a name that only fits the new picture: whenever this stops, the
+    // picture that is there never gets a layer of another one
+    let done = done
+        .and_then(|_| if under.is_some() { std::fs::rename(&tmp_under, &layer).map_err(|e| e.to_string()) } else { Ok(()) })
+        .and_then(|_| std::fs::rename(&tmp, path_of(id)).map_err(|e| e.to_string()));
     if let Err(e) = done {
         log(&format!("ezimage: {id} not saved ({e})"));
         let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_file(&tmp_under);
+        if old != Some(hash) {
+            let _ = std::fs::remove_file(&layer);
+        }
         return false;
     }
+    if let Some(old) = old.filter(|o| *o != hash || under.is_none()) {
+        let _ = std::fs::remove_file(under_path(id, old));
+    }
     crate::ezgallery::forget_thumb(id);
-    let hash = fnv(px);
     if let Ok(mut g) = ITEMS.lock() {
         match g.iter_mut().find(|i| i.id == id) {
             Some(it) => (it.w, it.h, it.hash) = (w, h, hash),

@@ -14,6 +14,7 @@ mod ezedit;
 mod ezgallery;
 mod ezimage;
 mod ezsnip;
+mod finder;
 mod flick;
 mod hovercard;
 mod launcher;
@@ -30,6 +31,7 @@ mod traymirror;
 mod traysvc;
 mod taskbar;
 mod tray;
+mod usage;
 mod usb;
 mod util;
 
@@ -151,6 +153,7 @@ fn main() {
         ezimage::init(hinst);
         ezgallery::register(hinst);
         ezedit::register(hinst);
+        ezedit::start_with(&cfg.ez_brush);
         settings::init(hinst);
         start::init(hinst);
         start::preload();

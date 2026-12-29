@@ -66,6 +66,8 @@ pub struct Cfg {
     pub ez_expire_min: u32,
     /// EZ Image doesn't keep copies for now.
     pub ez_paused: bool,
+    /// The editor's last used tool, colour and sizes (see ezedit::brush).
+    pub ez_brush: String,
     /// Start offers Hibernate (click twice); off out of the box.
     pub start_hibernate: bool,
     /// "Run as administrator"; off out of the box.
@@ -114,6 +116,7 @@ impl Default for Cfg {
             ez_max: 128,
             ez_expire_min: 0,
             ez_paused: false,
+            ez_brush: String::new(),
             start_hibernate: false,
             admin: false,
             off: false,
@@ -168,6 +171,7 @@ impl Cfg {
             "ez_files" => self.ez_files = b,
             "ez_edit" => self.ez_edit = b,
             "ez_paused" => self.ez_paused = b,
+            "ez_brush" => self.ez_brush = v.to_string(),
             "start_hibernate" => self.start_hibernate = b,
             "admin" => self.admin = b,
             "off" => self.off = b,

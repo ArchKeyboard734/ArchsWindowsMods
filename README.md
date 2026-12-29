@@ -31,7 +31,7 @@ versions, what you did, what you expected and what happened.
 | **🧭 Taskbar** | A bar on any edge of every monitor, in place of the Windows one. Pinned and open apps, live previews, download progress, attention flashes, tray icons, media, network, volume and a big clock. |
 | **🚀 Start** | The Windows key opens AWM's own Start: search, pinned apps, Store apps, and your Steam and Epic games. |
 | **👋 Flick windows** | Grab a window by its title bar and flick it to another monitor (it goes fullscreen there), up for fullscreen, down to minimise. |
-| **✂️ EZ Image** | Snip a window or an area, keep everything you copy in a gallery, and edit with crop, pen, shapes, pixelate and rotate. |
+| **✂️ EZ Image** | Snip a window or an area, keep everything you copy in a gallery, and edit with crop, pen, shapes, eraser, pixelate and rotate. |
 
 Everything moves smoothly: popups, menus and buttons slide and fade in and out, nothing just pops.
 
@@ -70,6 +70,14 @@ AWM remembers each part's setting, and it doesn't start with Windows while it is
 
 - The Windows key and the Start button open AWM's Start: search, pinned apps, Store apps, Steam
   and Epic games.
+- When more than one app fits what you type, the one you used most lately comes first. The ones
+  you use most are also at the top of the full list.
+- Show only programs or only games with the buttons under the search box, or with Ctrl+Tab. If an
+  app is in the wrong one, right-click it to move it.
+- Type it any way you like: initials (`cs2`, `vscode`), words in any order, `gta 5` for Grand
+  Theft Auto V, a program's file name (`regedit`), or with a typo.
+- What you use is only kept on your PC, in `%APPDATA%\AWM\start.txt`. Right-click an app to have
+  it forgotten.
 - Sleep, Restart and Shut down at the bottom. Restart and Shut down need a second click, so a
   slip never ends your session.
 - A Hibernate button can be added in Settings (it turns hibernation on in Windows if needed).
@@ -91,10 +99,13 @@ Grab a window by its title bar, flick, and let go:
   an area (Space moves the selection, and edges snap to windows).
 - Every image you copy is kept. Flick off the scissors (or right-click it) for the gallery: click
   an image to edit it, or copy, download, delete, pin, or drag images into other apps.
-- The editor has crop handles, pen, rectangle, line, pixelate, rotate and undo/redo. The save
-  button, or a click anywhere outside the editor, saves the edited image over the one in the
-  gallery (and copies it); its X closes it without saving. Scroll to zoom, drag with the middle
-  button (or Space) to move around, Ctrl+0 to fit the image again.
+- The editor has crop handles, pen, rectangle, line, an eraser (it takes away only what you
+  drew), pixelate, rotate and undo/redo. Drawings are kept apart from the picture under them, so
+  they can also be erased when you open it again later (copies and downloads have them drawn in).
+  The size is shown in pixels (scroll on it to change it), and your last tool, color and sizes are remembered. The save button, or a click anywhere outside the
+  editor, saves the edited image over the one in the gallery (and copies it); its X closes it
+  without saving. Scroll to zoom in on what you point at (it moves to the middle), drag with the
+  middle button (or Space) to move around, Ctrl+0 to fit the image again.
 - Settings can open every new snip in the editor right away.
 </details>
 

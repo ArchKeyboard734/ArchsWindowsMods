@@ -2844,6 +2844,33 @@ unsafe extern "system" fn fg_cb(_h: HWND, _m: u32, _id: usize, _t: u32) {
     }
 }
 
+/// Tells Start which app is used, once for every time it comes to the front. Only when it stays
+/// there for a moment: not what Alt+Tab passes on its way.
+fn note_use(fg: isize) {
+    thread_local! {
+        /// (the window in front, since when, Start knows)
+        static FRONT: Cell<(isize, f64, bool)> = const { Cell::new((0, 0.0, true)) };
+    }
+    if fg == -1 {
+        return; // one of our own popups: whatever is under it is still the one that is used
+    }
+    let (win, since, told) = FRONT.get();
+    if win != fg {
+        FRONT.set((fg, now_ms(), false));
+    } else if !told && now_ms() - since > 3000.0 {
+        FRONT.set((win, since, true));
+        let target = SH.with(|s| {
+            s.try_borrow().ok().and_then(|b| {
+                let who = &b.as_ref()?.entries.iter().find(|e| e.hwnd == win)?.who;
+                Some(who.ids.iter().find(|id| id.contains('!')).map_or_else(|| who.path.clone(), |id| format!("{APPS_FOLDER}{id}")))
+            })
+        });
+        if let Some(t) = target.filter(|t| !t.is_empty()) {
+            crate::start::in_front(&t);
+        }
+    }
+}
+
 unsafe fn refresh() {
     if BARS.with(|b| b.try_borrow().map(|b| b.is_empty()).unwrap_or(true)) {
         return;
@@ -2936,6 +2963,7 @@ unsafe fn refresh() {
             .unwrap_or(false),
         Err(_) => false,
     });
+    note_use(fg);
     // buttons handed from a closed window to its successor keep their place and animation
     let handovers = SH.with(|s| s.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(|sh| std::mem::take(&mut sh.handovers)))).unwrap_or_default();
     if !handovers.is_empty() {

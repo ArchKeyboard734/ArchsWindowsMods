@@ -31,15 +31,16 @@ versions, what you did, what you expected and what happened.
 | **🧭 Taskbar** | A bar on any edge of every monitor, in place of the Windows one. Pinned and open apps, live previews, download progress, attention flashes, tray icons, media, network, volume and a big clock. |
 | **🚀 Start** | The Windows key opens AWM's own Start: search, pinned apps, Store apps, and your Steam and Epic games. |
 | **👋 Flick windows** | Grab a window by its title bar and flick it to another monitor (it goes fullscreen there), up for fullscreen, down to minimise. |
-| **✂️ EZ Image** | Snip a window or an area, keep everything you copy in a gallery, and edit with crop, pen, shapes, eraser, pixelate and rotate. |
+| **✂️ EZ Image** | Snip a window or an area, keep every image you copy in a gallery (GIFs, SVGs and links to them too), and edit with crop, pen, shapes, a colour picker, eraser, pixelate and rotate. |
 
 Everything moves smoothly: popups, menus and buttons slide and fade in and out, nothing just pops.
 
 ## Get started
 
 1. [Download `awm.exe`](../../releases/latest/download/awm.exe) and run it. Keep it anywhere you like.
-2. AWM appears in the tray as its star. **Right-click the star** for Settings, where every part can
-   be switched on or off.
+2. AWM appears in the tray as its star. **Right-click the star** for Settings. Every module has its
+   own switch there, with its options under it. Options grey out while their module is off; click
+   one and the switch to turn on first flashes red.
 3. That's it. AWM starts with Windows from then on (you can switch that off in Settings).
    Slow to appear when you sign in? Windows opens startup apps one by one: turn on **Start before
    other apps** in Settings to put AWM first.
@@ -60,6 +61,7 @@ AWM remembers each part's setting, and it doesn't start with Windows while it is
 - Pinned apps and open apps: a white box for the active one, a line under the others. Live window
   previews on hover, download progress on the app's underline, and flashes when an app wants
   your attention (with its badge, like Discord's unread count).
+- Click the icon of the app in front to minimise it, even if its window has no minimise button.
 - Tray icons, including the ones Windows hides behind its arrow (in the bar's overflow popup).
   On Windows 11 AWM hosts the notification area itself and passes everything on to Windows.
 - Quick settings: media controls, EZ Image, network and volume, in any order (drag them). Pull
@@ -101,8 +103,8 @@ Grab a window by its title bar, flick, and let go:
 <summary><b>EZ Image</b></summary>
 
 - The scissors button on the taskbar snips: click a window to take just that window, or drag out
-  an area (Space moves the selection, and edges snap to windows). What you get is the screen as it
-  was when you pressed the button.
+  an area (Space moves the selection, and edges snap to windows, AWM's own Settings and bars
+  included). What you get is the screen as it was when you pressed the button, full-screen games too.
 - Set a snip delay in the gallery (click or scroll on the clock) to open a menu first. It is used up
   by one snip, unless you turn on "Keep". Click the scissors again to stop the countdown.
 - Every image you copy is kept. Flick off the scissors (or right-click it) for the gallery: click
@@ -115,17 +117,21 @@ Grab a window by its title bar, flick, and let go:
   links that end like such a file, right after you copy one, without cookies, and up to 64 MB (256 MB for
   video and sound). Settings turns it off.
 - SVGs work too, copied as a file or as a link: they become an ordinary picture of at least 1024 pixels.
-- The editor has crop handles, pen, rectangle, line, an eraser (it takes away only what you
-  drew), pixelate, rotate and undo/redo. Spin the dial beside the picture to turn it to any angle
-  (scroll on it for a degree at a time, hold Shift for steps of 15, click the angle for 0°). Drawings are kept apart from the picture under them, so
-  they can also be erased when you open it again later (copies and downloads have them drawn in).
-  The size is shown in pixels (scroll on it to change it), and your last tool, color and sizes are remembered.
-  The rainbow swatch opens a color picker (or type a code like `3583B9`), and the dropper under it takes
-  a color from the picture. The save button, or a click anywhere outside the
-  editor, saves the edited image over the one in the gallery (and copies it); its X closes it
-  without saving. Scroll to zoom in on what you point at (it moves to the middle), drag with the
-  middle button (or Space) to move around, Ctrl+0 to fit the image again.
 - Settings can open every new snip in the editor right away.
+
+The editor:
+- Crop handles, pen, rectangle, line, eraser, pixelate, rotate and undo/redo. Your last tool, colour
+  and sizes are remembered, and the size is shown in pixels (scroll on it to change it).
+- Drawings are kept apart from the picture under them: the eraser takes away only what you drew,
+  also when you open the image again later. Copies and downloads have the drawings in them.
+- Spin the dial beside the picture to turn it to any angle (scroll on it for a degree at a time,
+  hold Shift for steps of 15, click the angle for 0°).
+- The rainbow swatch opens a colour picker (or type a code like `3583B9`), and the dropper under it
+  takes a colour from the picture.
+- Scroll to zoom in on what you point at (it moves to the middle), drag with the middle button (or
+  Space) to move around, Ctrl+0 to fit the image again.
+- The save button, or a click anywhere outside the editor, saves the edited image over the one in
+  the gallery (and copies it). The X closes the editor without saving.
 </details>
 
 ## Good to know
@@ -136,7 +142,8 @@ Grab a window by its title bar, flick, and let go:
 - If you turn on "Run as administrator" in Settings, keep `awm.exe` in a folder that only
   administrators can change, such as `C:\Program Files\AWM`. Otherwise another program could swap
   it for something else.
-- If AWM ever stops while the Windows taskbar is hidden, run `awm.exe --restore`.
+- If AWM ever crashes, it puts the Windows taskbar back first. Should that stay hidden anyway, run
+  `awm.exe --restore`.
 
 ## Build it yourself
 

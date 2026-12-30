@@ -509,6 +509,72 @@ impl Qs {
     }
 }
 
+// ----- small quick settings: as big as a tray icon, and side by side like those -----
+
+fn parse_small(s: &str) -> Vec<Qs> {
+    s.split(',').filter_map(|t| QS_DEFAULT.iter().copied().find(|q| q.name() == t.trim())).collect()
+}
+
+fn is_small(q: Qs) -> bool {
+    QS_SMALL.with(|s| s.borrow().contains(&q))
+}
+
+fn set_small(which: &[Qs], small: bool) {
+    let names = QS_SMALL.with(|s| {
+        let mut s = s.borrow_mut();
+        *s = QS_DEFAULT.into_iter().filter(|q| if which.contains(q) { small } else { s.contains(q) }).collect();
+        s.iter().map(|q| q.name()).collect::<Vec<_>>().join(",")
+    });
+    config::ini_set("qs_small", &names);
+    kick();
+}
+
+pub fn all_small() -> bool {
+    QS_DEFAULT.into_iter().all(is_small)
+}
+
+pub fn set_all_small(on: bool) {
+    set_small(&QS_DEFAULT, on);
+}
+
+pub fn small_ez() -> bool {
+    is_small(Qs::Ez)
+}
+
+pub fn toggle_small_ez() {
+    set_small(&[Qs::Ez], !small_ez());
+}
+
+/// The rows the quick settings are in, and whether each is one of small icons: those go `across`
+/// in a row. Network and volume share a row where there is room (`pairs`).
+fn qs_lines(parts: &[Qs], small: impl Fn(Qs) -> bool, pairs: bool, across: usize) -> Vec<(Vec<Qs>, bool)> {
+    let mut rows: Vec<(Vec<Qs>, bool)> = Vec::new();
+    for &u in parts {
+        let two = |q: Qs| matches!(q, Qs::Net | Qs::Vol);
+        match rows.last_mut() {
+            Some((r, true)) if small(u) && r.len() < across => r.push(u),
+            Some((r, false)) if !small(u) && pairs && two(u) && r.len() == 1 && two(r[0]) => r.push(u),
+            _ => rows.push((vec![u], small(u))),
+        }
+    }
+    rows
+}
+
+#[test]
+fn small_quick_settings_share_rows_and_big_ones_stay_as_they_were() {
+    let all = QS_DEFAULT;
+    let none = |_: Qs| false;
+    assert_eq!(qs_lines(&all, none, false, 2).len(), 4);
+    let wide = qs_lines(&all, none, true, 4);
+    assert!(wide.len() == 3 && wide[2] == (vec![Qs::Net, Qs::Vol], false));
+    assert!(qs_lines(&all, |_| true, false, 2) == [(vec![Qs::Media, Qs::Ez], true), (vec![Qs::Net, Qs::Vol], true)]);
+    assert!(qs_lines(&all, |_| true, true, 4) == [(all.to_vec(), true)]);
+    // a big one in between splits them
+    let some = qs_lines(&all, |q| q != Qs::Ez, true, 4);
+    assert!(some == [(vec![Qs::Media], true), (vec![Qs::Ez], false), (vec![Qs::Net, Qs::Vol], true)]);
+    assert!(parse_small("vol, ez,what") == [Qs::Vol, Qs::Ez] && parse_small("").is_empty());
+}
+
 /// The saved order (top of the bar to bottom); parts it misses go where the default has them.
 fn parse_qs(s: &str) -> Vec<Qs> {
     let mut v: Vec<Qs> = s.split(',').filter_map(|t| QS_DEFAULT.iter().copied().find(|q| q.name() == t.trim())).collect();
@@ -528,6 +594,7 @@ fn qs_order() -> Vec<Qs> {
 thread_local! {
     static BARS: RefCell<Vec<Bar>> = const { RefCell::new(Vec::new()) };
     static QS_ORDER: RefCell<Vec<Qs>> = RefCell::new(QS_DEFAULT.to_vec());
+    static QS_SMALL: RefCell<Vec<Qs>> = const { RefCell::new(Vec::new()) };
     static SH: RefCell<Option<Shared>> = const { RefCell::new(None) };
     static ST: RefCell<Option<Settings>> = const { RefCell::new(None) };
     static INST: Cell<isize> = const { Cell::new(0) };
@@ -657,6 +724,7 @@ pub fn init(inst: HINSTANCE, cfg: &Cfg) {
         }
         SH.with(|s| *s.borrow_mut() = Some(sh));
         QS_ORDER.with(|o| *o.borrow_mut() = parse_qs(&cfg.qs_order));
+        QS_SMALL.with(|s| *s.borrow_mut() = parse_small(&cfg.qs_small));
         if cfg.taskbar_enabled {
             create_all();
             apply_native();
@@ -1088,6 +1156,9 @@ unsafe fn native_windows() -> Vec<HWND> {
 }
 
 unsafe fn set_native_hidden(hide: bool) {
+    if hide && crate::crash::dying() {
+        return;
+    }
     let mut abd: APPBARDATA = zeroed();
     abd.cbSize = size_of::<APPBARDATA>() as u32;
     let state = SHAppBarMessage(ABM_GETSTATE, &mut abd) as i32;
@@ -1118,7 +1189,7 @@ unsafe fn set_native_hidden(hide: bool) {
 /// flash into view.
 unsafe extern "system" fn native_shown(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
     // 0 = the window itself; NATIVE_ORIG is set only while AWM keeps them hidden
-    if id_object != 0 || hwnd.0.is_null() || NATIVE_ORIG.load(Ordering::Relaxed) < 0 {
+    if id_object != 0 || hwnd.0.is_null() || NATIVE_ORIG.load(Ordering::Relaxed) < 0 || crate::crash::dying() {
         return;
     }
     if matches!(class_name(hwnd).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
@@ -1278,15 +1349,20 @@ pub unsafe fn open_start_from_key() -> bool {
     }
 }
 
+/// Just show the Windows taskbars.
+pub unsafe fn show_native() {
+    for h in native_windows() {
+        let _ = ShowWindow(h, SW_SHOWNA);
+    }
+}
+
 /// Give the Windows taskbars back (also reachable as `awm.exe --restore`).
 pub unsafe fn restore_native() {
     crate::progress::repair();
     if NATIVE_ORIG.load(Ordering::Relaxed) >= 0 {
         set_native_hidden(false);
     } else {
-        for h in native_windows() {
-            let _ = ShowWindow(h, SW_SHOWNA);
-        }
+        show_native();
     }
 }
 
@@ -1392,35 +1468,31 @@ fn layout(bar: &Bar, sh: &Shared, cell_dip: i32) -> Layout {
             Qs::Vol => show_vol,
         })
         .collect();
-    let mut rows: Vec<Vec<Qs>> = Vec::new();
-    for u in units {
-        let pairs = side_by_side
-            && matches!(u, Qs::Net | Qs::Vol)
-            && rows.last().map(|r| r.len() == 1 && matches!(r[0], Qs::Net | Qs::Vol)).unwrap_or(false);
-        if pairs {
-            rows.last_mut().unwrap().push(u);
-        } else {
-            rows.push(vec![u]);
-        }
-    }
+    let rows = qs_lines(&units, is_small, side_by_side, tcols as usize);
+    let row_len = |small: bool| if small { tcell } else { qcell };
     let qs_v1 = length - clock_len;
-    let media_v0 = qs_v1 - rows.len() as i32 * qcell; // top of the quick settings
+    let media_v0 = qs_v1 - rows.iter().map(|r| row_len(r.1)).sum::<i32>(); // top of the quick settings
     let (mut wifi, mut vol) = (R::default(), R::default());
     let mut qs_items: Vec<(R, Hit)> = Vec::new();
     let mut qs_rows: Vec<(Qs, i32)> = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        let v0 = media_v0 + i as i32 * qcell;
-        let v1 = v0 + qcell;
+    let mut v1 = media_v0;
+    for (row, small) in &rows {
+        let v0 = v1;
+        v1 = v0 + row_len(*small);
         let n = row.len() as i32;
         for (k, u) in row.iter().enumerate() {
-            let (u0, u1) = (off + usable * k as i32 / n, off + usable * (k as i32 + 1) / n);
+            let (u0, u1) = if *small {
+                (off + k as i32 * tcell, off + (k as i32 + 1) * tcell) // where a tray icon would be
+            } else {
+                (off + usable * k as i32 / n, off + usable * (k as i32 + 1) / n)
+            };
             let r = m(u0, v0, u1, v1);
             qs_rows.push((*u, v0));
             match u {
                 Qs::Net => wifi = r,
                 Qs::Vol => vol = r,
                 Qs::Ez => qs_items.push((r, Hit::Ez)),
-                Qs::Media if side_by_side => {
+                Qs::Media if side_by_side && !small => {
                     qs_items.push((m(off, v0, off + usable / 2, v1), Hit::MediaPlay));
                     qs_items.push((m(off + usable / 2, v0, off + usable, v1), Hit::MediaNext));
                 }
@@ -1434,8 +1506,7 @@ fn layout(bar: &Bar, sh: &Shared, cell_dip: i32) -> Layout {
         (true, false) => wifi,
         _ => vol,
     };
-    let bsz = (18.0 * s) as i32;
-    let pad2 = (2.0 * s) as i32;
+    let (bsz, pad2) = if is_small(Qs::Net) { ((11.0 * s) as i32, 0) } else { ((18.0 * s) as i32, (2.0 * s) as i32) };
     let badge = if wifi.w() > 0 { R { l: wifi.r - bsz - pad2, t: wifi.b - bsz - pad2, r: wifi.r - pad2, b: wifi.b - pad2 } } else { R::default() };
     let tray_v1 = media_v0 - gap;
     let tray_v0 = tray_v1 - tray_len;
@@ -1705,17 +1776,18 @@ fn item_rect(lay: &Layout, h: Hit) -> Option<R> {
 // ============================================================================
 struct AppIcon {
     size: i32,
+    small: Option<Vec<(Col, f32)>>, // size x size colours and opacities, of an icon bigger than that
     shadow: Vec<(i32, i32, f32)>, // offsets from the icon's top left and opacity
 }
 
 unsafe fn app_icon(icon: HICON) -> AppIcon {
-    let mut size = 32;
+    let mut full = 32;
     let mut ii: ICONINFO = zeroed();
     if GetIconInfo(icon, &mut ii).is_ok() {
         let mut bm: BITMAP = zeroed();
         let bmp = if !ii.hbmColor.is_invalid() { ii.hbmColor } else { ii.hbmMask };
         if GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) != 0 {
-            size = bm.bmWidth.clamp(16, 64);
+            full = bm.bmWidth.clamp(16, 512);
         }
         if !ii.hbmColor.is_invalid() {
             let _ = DeleteObject(ii.hbmColor.into());
@@ -1724,23 +1796,69 @@ unsafe fn app_icon(icon: HICON) -> AppIcon {
             let _ = DeleteObject(ii.hbmMask.into());
         }
     }
+    // some apps give their window an icon of 512 pixels: no bigger on the bar than the others
+    let size = full.min(GetSystemMetrics(SM_CXICON).max(16));
     // Draw on black and white. The difference is how much background shows through,
     // for both alpha icons and old-style masked icons. GDI's alpha byte isn't reliable.
-    let mut back = Back::new(size * 2, size);
-    for row in back.px_mut().chunks_exact_mut(2 * size as usize) {
-        row[..size as usize].fill(0);
-        row[size as usize..].fill(0xffffff);
+    let mut back = Back::new(full * 2, full);
+    for row in back.px_mut().chunks_exact_mut(2 * full as usize) {
+        row[..full as usize].fill(0);
+        row[full as usize..].fill(0xffffff);
     }
-    let black = DrawIconEx(back.dc, 0, 0, icon, size, size, 0, None, DI_NORMAL);
-    let white = DrawIconEx(back.dc, size, 0, icon, size, size, 0, None, DI_NORMAL);
+    let black = DrawIconEx(back.dc, 0, 0, icon, full, full, 0, None, DI_NORMAL);
+    let white = DrawIconEx(back.dc, full, 0, icon, full, full, 0, None, DI_NORMAL);
     let _ = GdiFlush();
-    let shadow = if black.is_ok() && white.is_ok() {
-        icon_shadow(back.px(), size as usize)
-    } else {
-        Vec::new()
-    };
+    let (mut shadow, mut small) = (Vec::new(), None);
+    if black.is_ok() && white.is_ok() && !back.px().is_empty() {
+        if full > size {
+            let px = shrink(back.px(), full as usize, size as usize);
+            shadow = icon_shadow(&px, size as usize);
+            small = Some(see_through(&px, size as usize));
+        } else {
+            shadow = icon_shadow(back.px(), size as usize);
+        }
+    }
     back.free();
-    AppIcon { size, shadow }
+    AppIcon { size, small, shadow }
+}
+
+/// An icon drawn on black and, next to it, on white: from `full` to `size` pixels, each the
+/// average of the ones it covers (DrawIconEx skips pixels, which leaves ragged edges).
+fn shrink(px: &[u32], full: usize, size: usize) -> Vec<u32> {
+    let r = full as f32 / size as f32;
+    // the pixels that new pixel `i` covers, and how much of each
+    let covers = |i: usize| {
+        let (a, b) = (i as f32 * r, (i + 1) as f32 * r);
+        (a as usize..(b.ceil() as usize).min(full)).map(move |j| (j, (b.min(j as f32 + 1.0) - a.max(j as f32)).max(0.0)))
+    };
+    let mut out = vec![0; 2 * size * size];
+    for (i, o) in out.iter_mut().enumerate() {
+        let (x, y) = (i % (2 * size), i / (2 * size));
+        let left = if x < size { 0 } else { full };
+        let (mut sum, mut all) = ([0f32; 3], 0f32);
+        for (sy, wy) in covers(y) {
+            for (sx, wx) in covers(x % size) {
+                let p = px[sy * 2 * full + left + sx];
+                for (k, v) in sum.iter_mut().enumerate() {
+                    *v += wx * wy * ((p >> (8 * k)) & 255) as f32;
+                }
+                all += wx * wy;
+            }
+        }
+        *o = (0..3).map(|k| ((sum[k] / all).round() as u32) << (8 * k)).sum();
+    }
+    out
+}
+
+/// The colours and opacities of an icon drawn on black and, next to it, on white.
+fn see_through(px: &[u32], size: usize) -> Vec<(Col, f32)> {
+    let at = |i: usize| {
+        let (b, w) = (px[i], px[i + size]);
+        let a = 1.0 - (w & 255).saturating_sub(b & 255) as f32 / 255.0;
+        let ch = |sh: u32| if a > 0.0 { (((b >> sh) & 255) as f32 / a).round().min(255.0) as u32 } else { 0 };
+        (c(ch(16), ch(8), ch(0)), a)
+    };
+    (0..size * size).map(|i| at(i / size * 2 * size + i % size)).collect()
 }
 
 // A centred two-pixel blur keeps white strokes visible against the white selector.
@@ -1801,6 +1919,30 @@ fn white_icon_casts_a_soft_shadow_on_white() {
         assert!(row[3] < row[2] && row[2] < 255);
         assert_eq!(row[4], 255);
         assert_eq!(row[12], row[3]);
+    }
+}
+
+#[test]
+fn a_huge_icon_is_as_big_as_the_others() {
+    // 512 pixels: red, but see-through in the left quarter
+    let mut pixels = vec![0u32; 512 * 512];
+    for row in pixels.chunks_exact_mut(512) {
+        row[128..].fill(0xffff0000);
+    }
+    unsafe {
+        let icon = CreateIcon(None, 512, 512, 1, 32, vec![0; 512 * 64].as_ptr(), pixels.as_ptr().cast()).unwrap();
+        let n = GetSystemMetrics(SM_CXICON);
+        let mut back = Back::new(100, 100);
+        back.px_mut().fill(0x00ff00);
+        assert_eq!(draw_app_icon(&back.canvas(), back.dc, &mut HashMap::new(), icon.0 as isize, ' ', 50, 50, 1.0), n);
+        let _ = GdiFlush();
+        let row: Vec<u32> = back.px()[50 * 100..51 * 100].iter().map(|p| p & 0xffffff).collect();
+        back.free();
+        let _ = DestroyIcon(icon);
+        let l = (50 - n / 2) as usize;
+        let (red, end) = (l + n as usize / 4, l + n as usize);
+        assert!(row[red..end].iter().all(|p| *p == 0xff0000), "{row:x?}");
+        assert_eq!((row[l], row[end + 3]), (0x00ff00, 0x00ff00)); // what is behind it, also around it
     }
 }
 
@@ -2232,7 +2374,14 @@ unsafe fn draw_app_icon(
         for &(x, y, a) in &app.shadow {
             cv.blend(l + x, t + y, c(0, 0, 0), a);
         }
-        let _ = DrawIconEx(dc, l, t, handle, app.size, app.size, 0, None, DI_NORMAL);
+        if let Some(px) = &app.small {
+            let _ = GdiFlush();
+            for (i, &(col, a)) in px.iter().enumerate().filter(|(_, p)| p.1 > 0.0) {
+                cv.blend(l + i as i32 % app.size, t + i as i32 / app.size, col, a);
+            }
+        } else {
+            let _ = DrawIconEx(dc, l, t, handle, app.size, app.size, 0, None, DI_NORMAL);
+        }
         app.size
     } else {
         let hs = (15.0 * s) as i32;
@@ -2500,19 +2649,21 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, icons: &mut HashMap<i
             }
             Hit::Media => {
                 // the cover (or a note when the player gives none); a small badge shows it is paused
-                let side = (32.0 * s).round() as i32;
+                let small = is_small(Qs::Media);
+                let side = (if small { 18.0 } else { 32.0 } * s).round() as i32;
+                let rad = if small { 3.0 } else { 6.0 } * s;
                 let (l, t) = (cx - side / 2, cy - side / 2);
                 match crate::media::cover() {
-                    Some(px) => crate::media::draw_cover(&cv, &px, sh.media.cover_ver, l, t, side, 6.0 * s, 1.0),
+                    Some(px) => crate::media::draw_cover(&cv, &px, sh.media.cover_ver, l, t, side, rad, 1.0),
                     None => {
-                        cv.rrect(R { l, t, r: l + side, b: t + side }, 6.0 * s, c(60, 60, 60), 1.0);
+                        cv.rrect(R { l, t, r: l + side, b: t + side }, rad, c(60, 60, 60), 1.0);
                         crate::media::glyph_note(&cv, cx as f32, cy as f32, side as f32 * 0.62, TEXT);
                     }
                 }
                 if !sh.media.playing {
-                    let br = 8.0 * s;
+                    let br = if small { 5.0 } else { 8.0 } * s;
                     let (bx, by) = ((l + side) as f32 - br * 0.55, (t + side) as f32 - br * 0.55);
-                    cv.disc(bx, by, br + 1.5 * s, BG, 1.0);
+                    cv.disc(bx, by, br + if small { 1.0 } else { 1.5 } * s, BG, 1.0);
                     cv.disc(bx, by, br, c(236, 236, 236), 1.0);
                     crate::media::glyph_pause(&cv, bx, by, br * 1.05, BG);
                 }
@@ -2530,7 +2681,7 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, icons: &mut HashMap<i
                 crate::media::glyph_skip(&cv, cx as f32, cy as f32, 22.0 * s, 1.0, col);
             }
             Hit::Ez => {
-                cv.scissors(cx as f32, cy as f32, 20.0 * s as f32, TEXT);
+                cv.scissors(cx as f32, cy as f32, if is_small(Qs::Ez) { 15.0 } else { 20.0 } * s, TEXT);
             }
             _ => {}
         }
@@ -2548,7 +2699,8 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, icons: &mut HashMap<i
     let net = &sh.net;
     let au = &sh.audio;
     let (wx, wy) = (((lay.wifi.l + lay.wifi.r) / 2) as f32, ((lay.wifi.t + lay.wifi.b) / 2) as f32);
-    let gs = 26.0 * s;
+    let size = |q: Qs| if is_small(q) { 17.0 } else { 26.0 } * s;
+    let gs = size(Qs::Net);
     // (a part hidden in "Customise taskbar" has an empty rect)
     if lay.wifi.w() > 0 {
     if net.wifi_up {
@@ -2575,7 +2727,7 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, icons: &mut HashMap<i
     cv.speaker(
         ((lay.vol.l + lay.vol.r) / 2) as f32,
         ((lay.vol.t + lay.vol.b) / 2) as f32,
-        gs,
+        size(Qs::Vol),
         au.vol,
         au.muted || !au.has_out,
         TEXT,
@@ -2930,7 +3082,7 @@ unsafe fn refresh() {
     let tray = if tick % 3 == 1 { Some(traymirror::scan()) } else { None };
     let audio = sysinfo::audio();
     let net = sysinfo::net();
-    if st(|s| s.enabled && s.native_hidden) {
+    if st(|s| s.enabled && s.native_hidden) && !crate::crash::dying() {
         for h in native_windows() {
             if IsWindowVisible(h).as_bool() {
                 let _ = ShowWindow(h, SW_HIDE);
@@ -3232,6 +3384,7 @@ enum Act {
     StartMenu(R, Edge, f64),
     VolMenu,
     NetMenu,
+    MediaMenu(R, Edge, f64),
     MediaCmd(u8),
     Snip,
     Gallery(R, Edge, f64),
@@ -3283,7 +3436,8 @@ fn action_for(bar: &Bar, sh: &Shared, lay: &Layout, h: Hit, right: bool) -> Act 
         (Hit::Ez, true) => Act::Gallery(sr(item_rect(lay, Hit::Ez).unwrap_or_default()), bar.cfg.edge, bar.scale),
         (Hit::MediaPlay, false) => Act::MediaCmd(0),
         (Hit::MediaNext, false) => Act::MediaCmd(1),
-        (Hit::Media | Hit::MediaPlay | Hit::MediaNext, _) => Act::Popup(Kind::Media, sr(item_rect(lay, h).unwrap_or_default()), bar.cfg.edge, bar.scale, Vec::new()),
+        (Hit::Media | Hit::MediaPlay | Hit::MediaNext, true) => Act::MediaMenu(sr(item_rect(lay, h).unwrap_or_default()), bar.cfg.edge, bar.scale),
+        (Hit::Media, false) => Act::Popup(Kind::Media, sr(item_rect(lay, h).unwrap_or_default()), bar.cfg.edge, bar.scale, Vec::new()),
         _ => Act::None,
     }
 }
@@ -3320,12 +3474,20 @@ unsafe fn perform(act: Act, hwnd: HWND) {
         Act::Activate(h) => {
             let w = HWND(h as *mut c_void);
             let fg_win = GetForegroundWindow();
-            let fg = if fg_win.0.is_null() { 0 } else { GetAncestor(fg_win, GA_ROOTOWNER).0 as isize };
+            let fg = if fg_win.0.is_null() {
+                0
+            } else if matches!(class_name(fg_win).as_str(), "AWMTaskbar" | "AWMCard") {
+                // a click on the bar can take the focus from AWM's own windows (never from another
+                // program's): the one that had it is still the one in front
+                SH.with(|s| s.try_borrow().ok().and_then(|b| b.as_ref().map(|sh| sh.active))).unwrap_or(0)
+            } else {
+                GetAncestor(fg_win, GA_ROOTOWNER).0 as isize
+            };
             if IsIconic(w).as_bool() {
                 let _ = ShowWindow(w, SW_RESTORE);
                 let _ = SetForegroundWindow(w);
             } else if fg == h {
-                let _ = ShowWindow(w, SW_MINIMIZE);
+                minimize(w);
             } else {
                 let _ = SetForegroundWindow(w);
             }
@@ -3459,7 +3621,7 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                             let _ = SetForegroundWindow(w);
                         }
                         101 => {
-                            let _ = ShowWindow(w, SW_MINIMIZE);
+                            minimize(w);
                         }
                         102 => {
                             let _ = ShowWindow(w, SW_MAXIMIZE);
@@ -3616,6 +3778,8 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                 MenuItem::new(3, "Sounds"),
                 MenuItem::sep(),
                 MenuItem::new(4, if muted { "Unmute" } else { "Mute" }),
+                MenuItem::sep(),
+                small_item(Qs::Vol),
             ];
             show_menu(
                 hwnd,
@@ -3625,6 +3789,7 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                         1 => crate::open::tool("sndvol.exe", ""),
                         2 => sysinfo::open_uri("ms-settings:sound"),
                         3 => crate::open::tool("control.exe", "mmsys.cpl,,2"),
+                        SMALL_ID => set_small(&[Qs::Vol], !is_small(Qs::Vol)),
                         4 => {
                             sysinfo::toggle_mute();
                             refresh();
@@ -3640,6 +3805,8 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                 MenuItem::new(1, "Network & Internet settings"),
                 MenuItem::new(2, "Open Network Connections"),
                 MenuItem::new(3, "Wi-Fi settings"),
+                MenuItem::sep(),
+                small_item(Qs::Net),
             ];
             show_menu(
                 hwnd,
@@ -3649,12 +3816,40 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                         1 => sysinfo::open_uri("ms-settings:network"),
                         2 => crate::open::tool("control.exe", "ncpa.cpl"),
                         3 => sysinfo::open_uri("ms-settings:network-wifi"),
+                        SMALL_ID => set_small(&[Qs::Net], !is_small(Qs::Net)),
                         _ => {}
                     }
                 }),
             );
         }
+        Act::MediaMenu(anchor, edge, scale) => {
+            crate::hovercard::hide_now();
+            show_menu(
+                hwnd,
+                vec![MenuItem::new(1, "Show the player"), MenuItem::sep(), small_item(Qs::Media)],
+                Box::new(move |cmd| match cmd {
+                    1 => quick::open(Kind::Media, anchor, edge, scale, Vec::new()),
+                    SMALL_ID => set_small(&[Qs::Media], !is_small(Qs::Media)),
+                    _ => {}
+                }),
+            );
+        }
     }
+}
+
+/// Minimise a window, also one that has no button for it or doesn't want to.
+unsafe fn minimize(w: HWND) {
+    let _ = ShowWindow(w, SW_MINIMIZE);
+    if !IsIconic(w).as_bool() && IsWindowVisible(w).as_bool() {
+        let _ = ShowWindow(w, SW_FORCEMINIMIZE);
+    }
+}
+
+/// "Small icon" in the menu of a quick setting.
+const SMALL_ID: usize = 90;
+
+fn small_item(q: Qs) -> MenuItem {
+    MenuItem::new(SMALL_ID, "Small icon").checked(is_small(q))
 }
 
 /// Opens the taskbar-styled context menu at the pointer; `cb` gets the chosen item's id.
@@ -3955,8 +4150,12 @@ unsafe fn tip_visible() -> bool {
 
 /// A live preview of a window next to its taskbar button, like the Windows taskbar's thumbnails.
 /// False when the window can't be previewed (minimised), so the caller shows a plain tooltip.
-unsafe fn show_peek(win: isize, title: &str, anchor: R, edge: Edge, scale: f64) -> bool {
-    crate::hovercard::show(title, Some(win), anchor, edge, scale);
+/// When its app has media (`player`), the controls for that are under the title.
+unsafe fn show_peek(win: isize, title: &str, player: Option<String>, anchor: R, edge: Edge, scale: f64) -> bool {
+    match player {
+        Some(p) => crate::hovercard::show_playing(title, win, p, anchor, edge, scale),
+        None => crate::hovercard::show(title, Some(win), anchor, edge, scale),
+    }
     true
 }
 
@@ -4120,7 +4319,11 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             1 => format!("USB drive ({}:) · click to eject", sh.net.drives[0].letter),
                             n => format!("{n} USB drives · click to eject"),
                         },
-                        Hit::Ez => "Snip · flick out for recent images".to_string(),
+                        Hit::Ez => match crate::ezdelay::secs() {
+                            _ if crate::ezdelay::counting() => "Click to stop the countdown".to_string(),
+                            0 => "Snip · flick out for recent images".to_string(),
+                            s => format!("Snip in {s} s · flick out for recent images"),
+                        },
                         Hit::Wifi => {
                             if sh.net.wifi_up {
                                 format!("{} ({}%)", sh.net.ssid, sh.net.signal)
@@ -4154,20 +4357,29 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         _ => return None,
                     };
                     let sr = screen_rect(bar, r);
-                    let win = if let Hit::Win(w) = h { Some(w) } else { None };
-                    Some((text, sr, bar.cfg.edge, bar.scale, win, h == Hit::Media))
+                    let win = if let Hit::Win(w) = h {
+                        let who = sh.entries.iter().find(|e| e.hwnd == w).map(|e| &e.who);
+                        Some((w, who.and_then(|who| crate::media::player_of(&who.path, &who.ids))))
+                    } else {
+                        None
+                    };
+                    Some((text, sr, bar.cfg.edge, bar.scale, win, h == Hit::Media, h == Hit::Ez))
                 })
                 .flatten();
-                if let Some((text, sr, edge, scale, _, true)) = job.clone() {
+                let on_ez = job.as_ref().is_some_and(|j| j.6);
+                if let Some((text, sr, edge, scale, _, true, _)) = job.clone() {
                     // the cover: its title with buttons to pause and skip, which can be clicked
                     crate::hovercard::show_media(&text, sr, edge, scale);
-                } else if let Some((text, sr, edge, scale, win, _)) = job {
+                } else if let Some((text, sr, edge, scale, win, _, _)) = job {
                     // open windows get a live preview; minimised ones and everything else a tooltip
-                    if !win.map(|w| show_peek(w, &text, sr, edge, scale)).unwrap_or(false) {
+                    if !win.map(|(w, player)| show_peek(w, &text, player, sr, edge, scale)).unwrap_or(false) {
                         show_tip(&text, sr, edge, scale);
                     }
                 } else {
                     hide_tip(); // nothing to show here (any more)
+                }
+                if on_ez {
+                    crate::ezsnip::leave_out_card(); // already, for when the scissors are pressed
                 }
             }
             LRESULT(0)
@@ -4319,6 +4531,9 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let new = if h == Hit::None { None } else { Some(h) };
                 if new != bar.hover {
                     bar.hover = new;
+                    if new == Some(Hit::Ez) {
+                        crate::screen::warm(); // a snip may be next
+                    }
                     let _ = KillTimer(Some(bar.hwnd), TIMER_TIP);
                     // once a tooltip/preview is up, the next one follows the pointer straight away
                     let quick = tip_visible();
@@ -4377,6 +4592,7 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
                 Mv::Gallery(anchor, edge, scale) => {
+                    crate::ezsnip::forget();
                     hide_tip();
                     if !crate::ezgallery::just_closed() {
                         crate::ezgallery::open(anchor, edge, scale);
@@ -4439,6 +4655,9 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetCapture(bar.hwnd);
                 h
             });
+            if on == Some(Hit::Ez) {
+                crate::ezsnip::hold(); // what is on the screen now is what gets snipped
+            }
             crate::ezedit::bar_clicked(match on {
                 Some(Hit::Win(w)) => Some(w),
                 _ => None,
@@ -4477,6 +4696,7 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             })
             .unwrap_or(Act::None);
             perform(act, hwnd);
+            crate::ezsnip::forget();
             LRESULT(0)
         }
         WM_RBUTTONUP | WM_MBUTTONUP => {

@@ -427,7 +427,7 @@ pub unsafe fn open(kind: Kind, anchor: R, edge: Edge, scale: f64, icons: Vec<Tra
 pub unsafe fn open_menu(items: Vec<MenuItem>, at: (i32, i32), scale: f64, cb: Box<dyn FnOnce(usize)>) {
     close();
     // a hover card (title or preview) would sit in the way: it flies back while the menu is up
-    crate::hovercard::hide();
+    crate::hovercard::hide_now();
     let inst = HINSTANCE(INST.with(|i| i.get()) as *mut c_void);
     let px = |v: f64| (v * scale).round() as i32;
     let f_med = make_font(px(13.0), 400);

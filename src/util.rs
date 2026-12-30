@@ -71,6 +71,20 @@ pub fn now_ms() -> f64 {
     c as f64 * 1000.0 / f
 }
 
+/// How long ago this process was started.
+pub fn process_ms() -> f64 {
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut born, mut a, mut b, mut c) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    unsafe {
+        if GetProcessTimes(GetCurrentProcess(), &mut born, &mut a, &mut b, &mut c).is_err() {
+            return 0.0;
+        }
+        let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64;
+        (t(GetSystemTimeAsFileTime()) - t(born)) / 10_000.0
+    }
+}
+
 pub fn lerp(a: f64, b: f64, p: f64) -> f64 {
     a + (b - a) * p
 }

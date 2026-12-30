@@ -59,15 +59,20 @@ struct Card {
     fade: f64, // cross-fade from the old text/preview to the new, 1 = done
     last: f64,
     ticking: bool,
-    // the media card: the title plus previous / play-pause / next buttons. It takes clicks, and
-    // stays while the pointer is on it (hiding waits a moment, so the pointer can cross the gap)
+    // with media controls: previous / play-pause / next buttons under the title. It takes clicks,
+    // and stays while the pointer is on it (hiding waits a moment, so the pointer can cross the gap)
     media: bool,
+    player: Option<String>, // the app they are for (None: the current one, on the cover's card)
+    win: Option<isize>,     // the window a click beside them brings up
+    drawn: Option<(crate::media::Player, Option<u8>)>, // the controls as last drawn while it was still
     btns: Vec<(R, u8)>, // window coordinates; 0 previous, 1 play/pause, 2 next
     hot: Option<u8>,
     hide_at: Option<f64>,
 }
 
 const MEDIA_GRACE_MS: f64 = 300.0;
+/// The height of the media buttons (dip).
+const ROW_H: f64 = 36.0;
 
 thread_local! {
     static CARD: RefCell<Option<Card>> = const { RefCell::new(None) };
@@ -142,7 +147,13 @@ fn beside(anchor: R, edge: Edge, w: i32, h: i32, gap: i32) -> (i32, i32) {
 pub static PREVIEWS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn show(text: &str, win: Option<isize>, anchor: R, edge: Edge, scale: f64) {
-    show_card(text, win, false, anchor, edge, scale);
+    show_card(text, win, false, None, anchor, edge, scale);
+}
+
+/// The card of a window whose app has media: the same, with the buttons for `player` (see
+/// media::player_of) under the title.
+pub fn show_playing(text: &str, win: isize, player: String, anchor: R, edge: Edge, scale: f64) {
+    show_card(text, Some(win), true, Some(player), anchor, edge, scale);
 }
 
 /// The media card for the now-playing cover: `text` (title - artist) with previous, play/pause
@@ -152,13 +163,14 @@ pub fn show_media(text: &str, anchor: R, edge: Edge, scale: f64) {
     if crate::quick::open_kind() == Some(crate::quick::Kind::Media) {
         return;
     }
-    show_card(text, None, true, anchor, edge, scale);
+    show_card(text, None, true, None, anchor, edge, scale);
 }
 
-fn show_card(text: &str, win: Option<isize>, media: bool, anchor: R, edge: Edge, scale: f64) {
+fn show_card(text: &str, win: Option<isize>, media: bool, player: Option<String>, anchor: R, edge: Edge, scale: f64) {
     if text.is_empty() || crate::quick::menu_open() {
         return;
     }
+    let owner = win;
     let win = win.filter(|_| PREVIEWS.load(std::sync::atomic::Ordering::Relaxed));
     unsafe {
         CARD.with(|cc| {
@@ -188,6 +200,9 @@ fn show_card(text: &str, win: Option<isize>, media: bool, anchor: R, edge: Edge,
                     last: now_ms(),
                     ticking: false,
                     media: false,
+                    player: None,
+                    win: None,
+                    drawn: None,
                     btns: Vec::new(),
                     hot: None,
                     hide_at: None,
@@ -228,18 +243,20 @@ fn show_card(text: &str, win: Option<isize>, media: bool, anchor: R, edge: Edge,
             let with_thumb = c.thumb.is_some();
             // the new size
             let pad = (8.0 * s) as i32;
+            let row_h = if media { (ROW_H * s) as i32 } else { 0 };
             let (w, h) = match &c.thumb {
                 Some(t) => {
                     let k = (240.0 * s / t.sw as f64).min(150.0 * s / t.sh as f64).min(1.0);
                     let (tw, th) = ((t.sw as f64 * k) as i32, (t.sh as f64 * k) as i32);
-                    ((tw + 2 * pad).max((180.0 * s) as i32), (28.0 * s) as i32 + th + pad)
+                    ((tw + 2 * pad).max((180.0 * s) as i32), (28.0 * s) as i32 + row_h + th + pad)
                 }
                 None if media => {
                     let (tw, th) = measure(c.font, text);
                     let row = (3.0 * 40.0 * s) as i32;
-                    let _ = tw;
-                    // as wide as the buttons: a longer title is cut off with an ellipsis
-                    (row + pad * 2, th + pad + (36.0 * s) as i32 + pad / 2)
+                    // as wide as the buttons, a window's a bit more: a longer title is cut off
+                    // with an ellipsis
+                    let w = if player.is_some() { tw.clamp(row, (240.0 * s) as i32) } else { row };
+                    (w + pad * 2, th + pad + row_h + pad / 2)
                 }
                 None => {
                     let (tw, th) = measure(c.font, text);
@@ -254,6 +271,11 @@ fn show_card(text: &str, win: Option<isize>, media: bool, anchor: R, edge: Edge,
                 let t = WS_EX_TRANSPARENT.0 as isize;
                 SetWindowLongPtrW(c.hwnd, GWL_EXSTYLE, if media { ex & !t } else { ex | t });
             }
+            if c.player != player {
+                c.hot = None;
+            }
+            c.player = player;
+            c.win = owner;
             c.hide_at = None;
             let bar = popfx::bar_rect_at(anchor).unwrap_or(anchor);
             // out from the bar's inner edge, not from the item: on a wide bar the item can sit
@@ -404,13 +426,30 @@ unsafe extern "system" fn tick(_h: HWND, _m: u32, _id: usize, _t: u32) {
             let _ = ShowWindow(c.hwnd, SW_HIDE);
             return;
         }
-        frame(c);
-        // the media card keeps ticking while out: its play/pause button follows the player
-        if c.showing && c.vis >= 1.0 && settled && c.fade >= 1.0 && !c.media && c.hide_at.is_none() {
+        let still = c.showing && c.vis >= 1.0 && settled && c.fade >= 1.0;
+        // the media card keeps ticking while out: its play/pause button follows the player (it is
+        // only drawn again when that changes)
+        let now_is = (still && c.media).then(|| (controls(c), c.hot));
+        if now_is.is_none() || c.drawn != now_is {
+            frame(c);
+            c.drawn = now_is;
+        }
+        if still && !c.media && c.hide_at.is_none() {
             let _ = KillTimer(Some(c.hwnd), TIMER);
             c.ticking = false;
         }
     });
+}
+
+/// What the media buttons show and can do.
+fn controls(c: &Card) -> crate::media::Player {
+    match &c.player {
+        Some(app) => crate::media::player(app).unwrap_or_default(),
+        None => {
+            let s = crate::media::snap();
+            crate::media::Player { app_id: String::new(), playing: s.playing, can_prev: s.can_prev, can_next: s.can_next }
+        }
+    }
 }
 
 /// Draw the card as it is now and put it on screen.
@@ -428,20 +467,41 @@ fn frame(c: &mut Card) {
     let pos = (tuck.0 + ((fin.0 - tuck.0) as f64 * e).round() as i32, tuck.1 + ((fin.1 - tuck.1) as f64 * e).round() as i32);
     let clip = popfx::outside(c.edge, c.line, pos, w, h);
     let rad = (8.0 * s) as f32;
+    let (mut back, area) = draw(c, w, h);
+    popfx::ulw(c.hwnd, back.px(), w, h, rad, pos, clip, 255);
     unsafe {
-        let mut back = Back::new(w, h);
+        back.free();
+        // the live previews sit on top, cut where the card is still behind the bar
+        let fade = c.fade;
+        let has_old = c.old_thumb.is_some();
+        if let Some(t) = &c.thumb {
+            place_thumb(t, area, clip, if has_old { fade } else { 1.0 });
+        }
+        if let Some(t) = &c.old_thumb {
+            place_thumb(t, area, clip, 1.0 - fade);
+        }
+    }
+}
+
+/// The card's picture at w x h, and where the window preview goes in it.
+fn draw(c: &mut Card, w: i32, h: i32) -> (Back, R) {
+    let s = c.scale;
+    let rad = (8.0 * s) as f32;
+    unsafe {
+        let back = Back::new(w, h);
         let cv = back.canvas();
         cv.fill(R { l: 0, t: 0, r: w, b: h }, BORDER);
         cv.rrect(R { l: 1, t: 1, r: w - 1, b: h - 1 }, (rad - 1.0).min(h as f32 / 2.0 - 1.0).max(0.0), BG, 1.0);
         let pad = (8.0 * s) as i32;
         let title_h = (28.0 * s) as i32;
         let media = c.media;
-        let row_h = (36.0 * s) as i32;
+        let row_h = (ROW_H * s) as i32;
+        let with_thumb = c.text.with_thumb;
         let place = |t: &Text| {
-            if media {
-                (R { l: pad, t: 0, r: w - pad, b: h - row_h - pad / 2 }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
-            } else if t.with_thumb {
+            if t.with_thumb {
                 (R { l: pad, t: 0, r: w - pad, b: title_h }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
+            } else if media {
+                (R { l: pad, t: 0, r: w - pad, b: h - row_h - pad / 2 }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
             } else {
                 (R { l: 0, t: 0, r: w, b: h }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS)
             }
@@ -455,9 +515,11 @@ fn frame(c: &mut Card) {
         c.btns.clear();
         if media {
             // previous, play/pause, next: centred under the title
-            let snap = crate::media::snap();
+            let snap = controls(c);
             let bw = (40.0 * s) as i32;
-            let (y0, y1) = (h - row_h - pad / 2, h - pad / 2);
+            // (the preview goes below them)
+            let y0 = if with_thumb { title_h - (2.0 * s) as i32 } else { h - row_h - pad / 2 };
+            let y1 = y0 + row_h;
             let x0 = w / 2 - bw * 3 / 2;
             let g = (20.0 * s) as f32;
             for i in 0..3u8 {
@@ -481,18 +543,8 @@ fn frame(c: &mut Card) {
                 c.btns.push((r, i));
             }
         }
-        popfx::ulw(c.hwnd, back.px(), w, h, rad, pos, clip, 255);
-        back.free();
-        // the live previews sit on top, cut where the card is still behind the bar
-        let area = R { l: pad, t: title_h, r: w - pad, b: h - pad };
-        let fade = c.fade;
-        let has_old = c.old_thumb.is_some();
-        if let Some(t) = &c.thumb {
-            place_thumb(t, area, clip, if has_old { fade } else { 1.0 });
-        }
-        if let Some(t) = &c.old_thumb {
-            place_thumb(t, area, clip, 1.0 - fade);
-        }
+        let area = R { l: pad, t: title_h + if media { row_h } else { 0 }, r: w - pad, b: h - pad };
+        (back, area)
     }
 }
 
@@ -593,15 +645,74 @@ unsafe extern "system" fn card_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_LBUTTONDOWN => {
             let (x, y) = at();
-            let hit = CARD.with(|cc| cc.try_borrow().ok().and_then(|b| b.as_ref().and_then(|c| c.btns.iter().find(|b| b.0.contains(x, y)).map(|b| b.1))));
-            match hit {
-                Some(0) => crate::media::send(crate::media::Cmd::Prev),
-                Some(1) => crate::media::send(crate::media::Cmd::Toggle),
-                Some(2) => crate::media::send(crate::media::Cmd::Next),
-                _ => {}
+            use crate::media::Cmd;
+            let hit = CARD.with(|cc| {
+                let b = cc.try_borrow().ok()?;
+                let c = b.as_ref()?;
+                Some((c.btns.iter().find(|b| b.0.contains(x, y)).map(|b| b.1), c.player.clone(), c.win))
+            });
+            let Some((btn, player, win)) = hit else { return LRESULT(0) };
+            let cmd = match btn {
+                Some(0) => Cmd::Prev,
+                Some(1) => Cmd::Toggle,
+                Some(2) => Cmd::Next,
+                _ => {
+                    // the title or the preview: to the window
+                    if let Some(w) = win {
+                        hide_now();
+                        crate::taskbar::bring_forward(w);
+                    }
+                    return LRESULT(0);
+                }
+            };
+            match player {
+                Some(app) => crate::media::send_to(&app, cmd),
+                None => crate::media::send(cmd),
             }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+/// Not a check but a look: `cargo test -- --ignored pictures` draws the card of an app that plays
+/// something to %AWM_PICS%, without and with room for a preview.
+#[test]
+#[ignore]
+fn pictures_of_the_playing_card() {
+    let Ok(dir) = std::env::var("AWM_PICS") else { return };
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        for (name, with_thumb, w, h) in [("card-plain", false, 256, 76), ("card-preview", true, 256, 210)] {
+            let mut card = Card {
+                hwnd: HWND::default(),
+                scale: 1.0,
+                font: make_font(13, 600),
+                edge: Edge::Left,
+                line: 0,
+                tgt: (0.0, 0.0, w as f64, h as f64),
+                cur: (0.0, 0.0, w as f64, h as f64),
+                vis: 1.0,
+                showing: true,
+                text: Text { s: "A song that is playing - Brave".into(), with_thumb },
+                old_text: None,
+                thumb: None,
+                old_thumb: None,
+                fade: 1.0,
+                last: 0.0,
+                ticking: false,
+                media: true,
+                player: Some("brave.exe".into()),
+                win: None,
+                drawn: None,
+                btns: Vec::new(),
+                hot: Some(1),
+                hide_at: None,
+            };
+            let (mut b, area) = draw(&mut card, w, h);
+            assert!(card.btns.len() == 3 && card.btns.iter().all(|b| b.0.t > 0 && b.0.b <= h && (!with_thumb || b.0.b <= area.t)));
+            crate::ezedit::save_picture(&dir, name, &b);
+            b.free();
+        }
     }
 }

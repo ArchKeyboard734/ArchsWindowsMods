@@ -50,6 +50,8 @@ const PAUSE: &str = "M6 19h4V5H6v14zm8-14v14h4V5h-4z";
 const PLAY: &str = "M8 5v14l11-7z";
 const SWEEP: &str = "M15 16h4v2h-4zm0-8h7v2h-7zm0 4h6v2h-6zM3 18c0 1.1.9 2 2 2h6c1.1 0 2-.9 2-2V8H3v10zM14 5h-3l-1-1H6L5 5H2v2h12z";
 
+const CLOCK: &str = "M15 1H9v2h6V1zm-4 13h2V8h-2v6zm8.03-6.61l1.42-1.42c-.43-.51-.9-.99-1.41-1.41l-1.42 1.42C16.07 4.74 14.12 4 12 4c-4.97 0-9 4.03-9 9s4.02 9 9 9 9-4.03 9-9c0-2.12-.74-4.07-1.97-5.61zM12 20c-3.87 0-7-3.13-7-7s3.13-7 7-7 7 3.13 7 7-3.13 7-7 7z";
+
 const WM_THUMBS: u32 = WM_APP + 2;
 const TIMER_ANIM: usize = 1;
 
@@ -60,9 +62,17 @@ static THUMBS: Mutex<Option<HashMap<(u64, i32, i32), Vec<u32>>>> = Mutex::new(No
 enum Hot {
     Tile(u64, Option<u8>), // the image, and which button (0 copy, 1 pin, 2 download, 3 delete)
     Snip,
+    /// the delay before a snip, and whether it stays on after one
+    Delay,
+    Keep,
     Pause,
     Clear,
+    /// the scissors on the taskbar are as small as a tray icon
+    Small,
 }
+
+/// The header's buttons from right to left, and how wide each is.
+const HEADER: [(Hot, f64); 6] = [(Hot::Snip, 30.0), (Hot::Delay, 62.0), (Hot::Keep, 72.0), (Hot::Pause, 30.0), (Hot::Clear, 30.0), (Hot::Small, 30.0)];
 
 struct Tile {
     x: f32,
@@ -149,6 +159,7 @@ pub unsafe fn open(anchor: R, edge: Edge, scale: f64) {
         close();
         return;
     }
+    crate::screen::warm(); // for its Snip button
     let items = ezimage::items();
     let mons = monitors();
     let (mon, screen) = mons.get(best_monitor(&mons, anchor)).map(|m| (m.work, m.full)).unwrap_or((anchor, anchor));
@@ -232,6 +243,10 @@ pub fn refresh() {
                     }
                 }
                 g.items = items;
+                // (fewer images: not scrolled past the last row)
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                g.scroll_to = g.scroll_to.min(max_scroll(g, rc.bottom));
             }
         });
         request_thumbs(hwnd);
@@ -348,22 +363,25 @@ fn corner_fill(cv: &crate::canvas::Canvas, r: R, k: usize, rad: f32, col: Col, a
     }
 }
 
-/// The header buttons, right to left: snip, pause, clear all.
-fn header_btn(i: i32, w: i32, l: &Lay, s: f64) -> (f32, f32, f32) {
-    let b = (30.0 * s) as f32;
-    ((w - l.pad) as f32 - b - i as f32 * (b + 4.0 * s as f32), (l.head as f32 - b) / 2.0, b)
+/// Where the header's buttons are.
+fn header(w: i32, l: &Lay, s: f64) -> [(R, Hot); 6] {
+    let h = (30.0 * s) as i32;
+    let t = (l.head - h) / 2;
+    let mut r = w - l.pad;
+    HEADER.map(|(hot, wd)| {
+        let b = R { l: r - (wd * s) as i32, t, r, b: t + h };
+        r = b.l - (4.0 * s) as i32;
+        (b, hot)
+    })
 }
 
 fn hit(g: &Gallery, px: i32, py: i32, w: i32) -> Option<Hot> {
     let s = g.scale;
     let Lay { tw, th, head, .. } = g.lay;
-    let (px, py) = (px as f32, py as f32);
-    for (i, hb) in [Hot::Snip, Hot::Pause, Hot::Clear].into_iter().enumerate() {
-        let (bx, by, b) = header_btn(i as i32, w, &g.lay, s);
-        if px >= bx && px < bx + b && py >= by && py < by + b {
-            return Some(hb);
-        }
+    if let Some((_, hb)) = header(w, &g.lay, s).into_iter().find(|b| b.0.contains(px, py)) {
+        return Some(hb);
     }
+    let (px, py) = (px as f32, py as f32);
     if py < head as f32 {
         return None;
     }
@@ -399,6 +417,13 @@ unsafe fn render(g: &Gallery, w: i32, h: i32) -> Back {
     for it in &g.items.clone() {
         let Some(t) = g.tiles.get(&it.id) else { continue };
         draw_tile(&cv, it.id, t, g, tw, th, thumbs.as_ref());
+        if it.gif && t.a > 0.5 {
+            // which ones move: in the middle of the bottom, between the buttons
+            let (x, b) = (t.x.round() as i32 + tw / 2, (t.y - g.scroll).round() as i32 + th - (6.0 * s) as i32);
+            let r = R { l: x - (15.0 * s) as i32, t: b - (17.0 * s) as i32, r: x + (15.0 * s) as i32, b };
+            cv.rrect(r, 4.0 * sf, c(0, 0, 0), 0.7);
+            text(back.dc, g.font_small, "GIF", r, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
     }
     // tiles on their way out
     for (id, t) in g.tiles.iter().filter(|(_, t)| t.dying) {
@@ -411,6 +436,12 @@ unsafe fn render(g: &Gallery, w: i32, h: i32) -> Back {
     let armed = g.clear_armed.map(|t| now_ms() - t < 2500.0).unwrap_or(false);
     let count = if armed {
         "Click again to clear".to_string()
+    } else if g.hot == Some(Hot::Delay) {
+        "Snip delay: click or scroll".to_string()
+    } else if g.hot == Some(Hot::Keep) {
+        "Keep the delay after a snip".to_string()
+    } else if g.hot == Some(Hot::Small) {
+        "Small icon on the taskbar".to_string()
     } else if ezimage::PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
         "paused".to_string()
     } else if n == 1 {
@@ -418,17 +449,55 @@ unsafe fn render(g: &Gallery, w: i32, h: i32) -> Back {
     } else {
         format!("{n} images")
     };
-    text(back.dc, g.font_small, &count, R { l: pad + (78.0 * s) as i32, t: 0, r: w, b: head }, if armed { RED } else { DIM }, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let buttons = header(w, &g.lay, s);
+    text(back.dc, g.font_small, &count, R { l: pad + (78.0 * s) as i32, t: 0, r: buttons[5].0.l - (6.0 * s) as i32, b: head }, if armed { RED } else { DIM }, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
     let paused = ezimage::PAUSED.load(std::sync::atomic::Ordering::Relaxed);
-    for (i, (hb, icon)) in [(Hot::Snip, SCISSORS), (Hot::Pause, if paused { PLAY } else { PAUSE }), (Hot::Clear, SWEEP)].into_iter().enumerate() {
-        let (bx, by, b) = header_btn(i as i32, w, &g.lay, s);
-        let r = R { l: bx as i32, t: by as i32, r: (bx + b) as i32, b: (by + b) as i32 };
+    let delay = crate::ezdelay::secs();
+    for (r, hb) in buttons {
         if hb == Hot::Clear && armed {
             cv.rrect(r, 6.0 * sf, RED, 0.9);
         } else if g.hot == Some(hb) {
             cv.rrect(r, 6.0 * sf, c(255, 255, 255), 0.1);
         }
-        cv.path_icon(icon, bx + b / 2.0, by + b / 2.0, 18.0 * sf, TEXT, 1.0);
+        let (mid, b) = ((r.t + r.b) as f32 / 2.0, r.h() as f32);
+        let left = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
+        match hb {
+            Hot::Delay => {
+                let col = if delay > 0 { TEXT } else { DIM };
+                cv.path_icon(CLOCK, r.l as f32 + b / 2.0, mid, 18.0 * sf, col, 1.0);
+                text(back.dc, g.font_small, &crate::ezdelay::label(delay), R { l: r.l + (29.0 * s) as i32, ..r }, col, left);
+            }
+            Hot::Keep => {
+                // a small switch
+                let on = crate::ezdelay::keep();
+                let (l, tw, th) = (r.l + (7.0 * s) as i32, (26.0 * s) as i32, (14.0 * s) as i32);
+                let t = mid.round() as i32 - th / 2;
+                cv.rrect(R { l, t, r: l + tw, b: t + th }, th as f32 / 2.0, if on { TEXT } else { c(78, 78, 78) }, 1.0);
+                let kx = if on { l + tw - th / 2 } else { l + th / 2 };
+                cv.disc(kx as f32, t as f32 + th as f32 / 2.0, th as f32 / 2.0 - 2.5 * sf, if on { c(36, 36, 36) } else { c(196, 196, 196) }, 1.0);
+                text(back.dc, g.font_small, "Keep", R { l: l + tw + (6.0 * s) as i32, ..r }, if on { TEXT } else { DIM }, left);
+            }
+            Hot::Small => {
+                // small scissors in the corner of where big ones would be
+                let on = crate::taskbar::small_ez();
+                let col = if on { TEXT } else { DIM };
+                let (cx, q) = ((r.l + r.r) as f32 / 2.0, 9.0 * sf);
+                let o = R { l: (cx - q) as i32, t: (mid - q) as i32, r: (cx + q) as i32, b: (mid + q) as i32 };
+                let m = (1.5 * sf).round() as i32;
+                cv.rrect(o, 4.0 * sf, col, 1.0);
+                cv.rrect(R { l: o.l + m, t: o.t + m, r: o.r - m, b: o.b - m }, 4.0 * sf - m as f32, if on { c(70, 70, 70) } else { c(32, 32, 32) }, 1.0);
+                cv.path_icon(SCISSORS, cx, mid, 11.0 * sf, col, 1.0);
+            }
+            _ => {
+                let icon = match hb {
+                    Hot::Snip => SCISSORS,
+                    Hot::Clear => SWEEP,
+                    _ if paused => PLAY,
+                    _ => PAUSE,
+                };
+                cv.path_icon(icon, (r.l + r.r) as f32 / 2.0, mid, 18.0 * sf, TEXT, 1.0);
+            }
+        }
     }
     if n == 0 {
         text(back.dc, g.font_small, "Copy an image or snip one, and it shows up here", R { l: pad, t: head, r: w - pad, b: h - pad / 2 }, DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -509,6 +578,9 @@ unsafe fn act(hot: Hot) {
             close();
             crate::ezimage::snip();
         }
+        Hot::Delay => crate::ezdelay::set(crate::ezdelay::next(crate::ezdelay::secs())),
+        Hot::Keep => crate::ezdelay::toggle_keep(),
+        Hot::Small => crate::taskbar::toggle_small_ez(),
         Hot::Pause => {
             ezimage::set_paused(!ezimage::PAUSED.load(std::sync::atomic::Ordering::Relaxed));
             refresh();
@@ -653,14 +725,19 @@ unsafe extern "system" fn gal_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let (x, y) = xy(lp);
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            GAL.with(|g| {
-                if let Some(g) = g.borrow_mut().as_mut() {
-                    g.press = match hit(g, x, y, rc.right) {
-                        Some(Hot::Tile(id, None)) => Some((id, x, y)),
-                        _ => None,
-                    };
-                }
+            let on = GAL.with(|g| {
+                let mut b = g.borrow_mut();
+                let g = b.as_mut()?;
+                let on = hit(g, x, y, rc.right);
+                g.press = match on {
+                    Some(Hot::Tile(id, None)) => Some((id, x, y)),
+                    _ => None,
+                };
+                on
             });
+            if on == Some(Hot::Snip) {
+                crate::ezsnip::hold(); // what is on the screen now is what gets snipped
+            }
             LRESULT(0)
         }
         WM_LBUTTONUP => {
@@ -681,12 +758,20 @@ unsafe extern "system" fn gal_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 Some(h) => act(h),
                 None => {}
             }
+            crate::ezsnip::forget();
+            kick(hwnd);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
             let d = ((wp.0 >> 16) & 0xffff) as i16 as f32;
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
+            if GAL.with(|g| g.borrow().as_ref().is_some_and(|g| g.hot == Some(Hot::Delay))) {
+                // a second a notch (a touchpad's small parts: one each)
+                crate::ezdelay::set(crate::ezdelay::scrolled(crate::ezdelay::secs(), if d.abs() < 120.0 { d.signum() } else { d / 120.0 } as i32));
+                kick(hwnd);
+                return LRESULT(0);
+            }
             GAL.with(|g| {
                 if let Some(g) = g.borrow_mut().as_mut() {
                     let ms = max_scroll(g, rc.bottom);
@@ -737,6 +822,16 @@ fn the_grid_fills_its_width_and_every_button_is_in_its_tile() {
     }
 }
 
+#[test]
+fn the_header_has_room_for_its_buttons_beside_the_title() {
+    // (the narrowest: a 1366 wide screen at 125%)
+    for (w, s) in [(816, 1.0), (580, 1.0), (580, 1.25), (1632, 2.0)] {
+        let b = header(w, &lay_out(w, s), s);
+        assert!(b.windows(2).all(|p| p[1].0.r < p[0].0.l));
+        assert!(b[5].0.l as f64 >= (12.0 + 78.0 + 60.0) * s, "{w} at {s}: {:?}", b[5].0);
+    }
+}
+
 /// Not a check but a look: `cargo test -- --ignored pictures` draws the gallery to %AWM_PICS%.
 #[test]
 #[ignore]
@@ -749,7 +844,7 @@ fn pictures_of_the_gallery() {
         let items: Vec<Item> = [(1600, 900), (300, 900), (900, 200), (400, 400), (40, 30), (1080, 1920), (700, 500), (2000, 300), (500, 340), (640, 640)]
             .iter()
             .enumerate()
-            .map(|(i, (w, h))| Item { id: i as u64 + 1, w: *w, h: *h, hash: 0, pinned: i == 1 || i == 3, snip: false })
+            .map(|(i, (w, h))| Item { id: i as u64 + 1, w: *w, h: *h, hash: 0, pinned: i == 1 || i == 3, snip: false, gif: i == 3 || i == 5 })
             .collect();
         for it in &items {
             let k = (lay.tw as f32 / it.w as f32).min(lay.th as f32 / it.h as f32).min(1.0);
@@ -763,6 +858,11 @@ fn pictures_of_the_gallery() {
         g.tiles.get_mut(&4).unwrap().hover = 1.0;
         let mut b = render(&g, w, h);
         crate::ezedit::save_picture(&dir, "gallery", &b);
+        b.free();
+        crate::ezdelay::start_with(5, true);
+        g.hot = Some(Hot::Delay);
+        let mut b = render(&g, w, h);
+        crate::ezedit::save_picture(&dir, "gallery_delay", &b);
         b.free();
     }
 }

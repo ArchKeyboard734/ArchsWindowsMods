@@ -41,6 +41,8 @@ Everything moves smoothly: popups, menus and buttons slide and fade in and out, 
 2. AWM appears in the tray as its star. **Right-click the star** for Settings, where every part can
    be switched on or off.
 3. That's it. AWM starts with Windows from then on (you can switch that off in Settings).
+   Slow to appear when you sign in? Windows opens startup apps one by one: turn on **Start before
+   other apps** in Settings to put AWM first.
    On its first run, AWM's taskbar starts with the apps you had pinned to the Windows taskbar.
 
 **Back to normal in one click:** right-click the star and pick **Turn AWM off**. The Windows
@@ -62,6 +64,9 @@ AWM remembers each part's setting, and it doesn't start with Windows while it is
   On Windows 11 AWM hosts the notification area itself and passes everything on to Windows.
 - Quick settings: media controls, EZ Image, network and volume, in any order (drag them). Pull
   the network or volume icon away from the bar for the quick-settings panel.
+  Right-click one for "Small icon" to make it as small as the tray icons (for the scissors that
+  button is in the gallery), or make them all small in Settings.
+- Hover an app that is playing something for previous, play/pause and next under its name.
 - A big clock that fits the bar, whatever its size or orientation.
 </details>
 
@@ -96,13 +101,27 @@ Grab a window by its title bar, flick, and let go:
 <summary><b>EZ Image</b></summary>
 
 - The scissors button on the taskbar snips: click a window to take just that window, or drag out
-  an area (Space moves the selection, and edges snap to windows).
+  an area (Space moves the selection, and edges snap to windows). What you get is the screen as it
+  was when you pressed the button.
+- Set a snip delay in the gallery (click or scroll on the clock) to open a menu first. It is used up
+  by one snip, unless you turn on "Keep". Click the scissors again to stop the countdown.
 - Every image you copy is kept. Flick off the scissors (or right-click it) for the gallery: click
   an image to edit it, or copy, download, delete, pin, or drag images into other apps.
+- GIFs keep moving: copy one in your browser and AWM gets it from the website it is on, keeps it in
+  the gallery and puts it on the clipboard as a file, so you can paste it in a chat or a folder
+  without saving it first. It only does this for `https` addresses of a GIF (Settings turns it off).
+- Copy a link to an image, a GIF, a video or a sound, and the file itself is ready to paste (where only
+  text fits, you still paste the link). Images and GIFs go in the gallery too. AWM only opens `https`
+  links that end like such a file, right after you copy one, without cookies, and up to 64 MB (256 MB for
+  video and sound). Settings turns it off.
+- SVGs work too, copied as a file or as a link: they become an ordinary picture of at least 1024 pixels.
 - The editor has crop handles, pen, rectangle, line, an eraser (it takes away only what you
-  drew), pixelate, rotate and undo/redo. Drawings are kept apart from the picture under them, so
+  drew), pixelate, rotate and undo/redo. Spin the dial beside the picture to turn it to any angle
+  (scroll on it for a degree at a time, hold Shift for steps of 15, click the angle for 0°). Drawings are kept apart from the picture under them, so
   they can also be erased when you open it again later (copies and downloads have them drawn in).
-  The size is shown in pixels (scroll on it to change it), and your last tool, color and sizes are remembered. The save button, or a click anywhere outside the
+  The size is shown in pixels (scroll on it to change it), and your last tool, color and sizes are remembered.
+  The rainbow swatch opens a color picker (or type a code like `3583B9`), and the dropper under it takes
+  a color from the picture. The save button, or a click anywhere outside the
   editor, saves the edited image over the one in the gallery (and copies it); its X closes it
   without saving. Scroll to zoom in on what you point at (it moves to the middle), drag with the
   middle button (or Space) to move around, Ctrl+0 to fit the image again.

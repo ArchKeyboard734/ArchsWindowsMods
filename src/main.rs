@@ -10,10 +10,14 @@
 mod admin;
 mod canvas;
 mod config;
+mod crash;
+mod ezdelay;
 mod ezedit;
 mod ezgallery;
+mod ezgif;
 mod ezimage;
 mod ezsnip;
+mod ezsvg;
 mod finder;
 mod flick;
 mod hovercard;
@@ -22,6 +26,7 @@ mod media;
 mod open;
 mod popfx;
 mod progress;
+mod screen;
 mod quick;
 mod settings;
 mod start;
@@ -49,6 +54,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 fn main() {
     admin::distrust_junctions();
+    if std::env::args().nth(1).is_some_and(|a| a == "--svg") {
+        return ezsvg::serve(); // (nothing of the rest: another AWM is the taskbar)
+    }
     // a crash must never leave the user without a taskbar: record it and give the native ones back
     std::panic::set_hook(Box::new(|info| {
         let msg = format!("PANIC: {info}");
@@ -82,7 +90,15 @@ fn main() {
             return;
         }
 
+        crash::guard(|what| {
+            taskbar::show_native(); // first: whatever goes wrong after this, that is there
+            taskbar::restore_native();
+            let _ = std::fs::write(config::ini_path().with_file_name("crash.log"), what);
+            util::log(what);
+            flick::restore_all_parked();
+        });
         std::panic::set_hook(Box::new(|info| {
+            crash::set_dying();
             util::log(&format!("panic: {info}"));
             flick::restore_all_parked();
             taskbar::restore_native();
@@ -116,12 +132,11 @@ fn main() {
         start::ENABLED.store(cfg.start_menu, Ordering::Relaxed);
         start::HIBERNATE.store(cfg.start_hibernate, Ordering::Relaxed);
         hovercard::PREVIEWS.store(cfg.previews, Ordering::Relaxed);
-        startup::ensure(cfg.autostart.unwrap_or(true), cfg.off);
-        startup::ensure_shortcut();
-        admin::remove_old_task();
         if admin::elevate_unasked() {
             return;
         }
+        startup::start_with(cfg.start_first);
+        let mut at = vec![("start", util::process_ms())];
         let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
         flick::ENABLED.store(cfg.flick_enabled, Ordering::Relaxed);
 
@@ -142,24 +157,36 @@ fn main() {
         if admin::elevated() {
             admin::allow_messages(tray);
         }
+        at.push(("tray", util::process_ms()));
         sysinfo::init();
         quick::init(hinst);
         ezimage::ENABLED.store(cfg.ez_image, Ordering::Relaxed);
         ezimage::FILES.store(cfg.ez_files, Ordering::Relaxed);
+        ezimage::GIFS.store(cfg.ez_gifs, Ordering::Relaxed);
+        ezimage::LINKS.store(cfg.ez_links, Ordering::Relaxed);
         ezimage::EDIT_SNIPS.store(cfg.ez_edit, Ordering::Relaxed);
         ezimage::PAUSED.store(cfg.ez_paused, Ordering::Relaxed);
         ezimage::MAX.store(cfg.ez_max, Ordering::Relaxed);
         ezimage::EXPIRE_MIN.store(cfg.ez_expire_min, Ordering::Relaxed);
+        ezdelay::start_with(cfg.ez_delay, cfg.ez_delay_keep);
         ezimage::init(hinst);
         ezgallery::register(hinst);
         ezedit::register(hinst);
         ezedit::start_with(&cfg.ez_brush);
+        at.push(("images", util::process_ms()));
         settings::init(hinst);
         start::init(hinst);
         start::preload();
         media::start();
         start::install_key_hook(hinst);
+        at.push(("Start", util::process_ms()));
         taskbar::init(hinst, &cfg);
+        at.push(("taskbars", util::process_ms()));
+        util::log(&format!("started, ms after the process: {}", at.iter().map(|a| format!("{} {:.0}", a.0, a.1)).collect::<Vec<_>>().join(", ")));
+        // what can wait until there is a taskbar
+        startup::ensure(cfg.autostart.unwrap_or(true), cfg.off);
+        startup::ensure_shortcut();
+        admin::remove_old_task();
         if cfg.progress && !cfg.off {
             progress::start(); // receives apps' taskbar progress (downloads etc.)
         }

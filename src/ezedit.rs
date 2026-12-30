@@ -1,7 +1,8 @@
 //! EZ Image's editor: a crop box with handles on the picture's edges (applied only when
 //! saving), pen, rectangle, line and pixelate in a range of colours with a size slider, an eraser
 //! that takes away only what was drawn (also what was drawn an earlier time: it is kept as a layer
-//! of its own), rotate, undo/redo and save. It starts with the tool, colour and sizes used last. Clicking anywhere outside it saves and closes it; its X closes it without
+//! of its own), rotate, undo/redo and save. Beside the picture is a big dial that turns it to any
+//! angle: the upright picture is kept, so turning it again and again never makes it worse. It starts with the tool, colour and sizes used last. Clicking anywhere outside it saves and closes it; its X closes it without
 //! saving, and so does Esc (pressed twice when there are edits). It is a window like any app's:
 //! it can be minimised (to its icon on the taskbar) and maximised.
 //!
@@ -36,6 +37,8 @@ const COLORS: [Col; 16] = [
     c(20, 20, 20), c(130, 130, 130), c(145, 30, 35), c(140, 88, 50), c(245, 210, 170), c(25, 105, 55), c(28, 58, 150), c(240, 110, 180),
 ];
 const COLOR_COLS: usize = 8;
+/// `Ed::color` for the one of your own (`Ed::own`).
+const OWN: usize = COLORS.len();
 /// A picture of a few big pixels: what the pixelate button and its size sample show.
 const MOSAIC: [Col; 16] = [
     c(120, 185, 235), c(150, 205, 245), c(245, 235, 190), c(135, 195, 240),
@@ -64,6 +67,7 @@ const PEN: &str = "M7 14c-1.66 0-3 1.34-3 3 0 1.31-1.16 2-2 2 .92 1.22 2.49 2 4 
 const RECT_I: &str = "M18 4H6c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 14H6V6h12v12z";
 const LINE_I: &str = "M3.7 21.7L2.3 20.3 20.3 2.3l1.4 1.4z";
 const ERASER: &str = "M16.24 3.56l4.95 4.94c.78.79.78 2.05 0 2.84L12 20.53c-1.56 1.56-4.09 1.56-5.66 0L2.81 17c-.78-.79-.78-2.05 0-2.84l10.6-10.6c.79-.78 2.05-.78 2.83 0zM4.22 15.58l3.54 3.53c.78.79 2.04.79 2.83 0l3.53-3.53-4.95-4.95-4.95 4.95z";
+const DROPPER: &str = "M20.71 5.63l-2.34-2.34c-.39-.39-1.02-.39-1.41 0l-3.12 3.12-1.93-1.91-1.41 1.41 1.42 1.42L3 16.25V21h4.75l8.92-8.92 1.42 1.42 1.41-1.41-1.92-1.92 3.12-3.12c.4-.4.4-1.03.01-1.42zM6.92 19L5 17.08l8.06-8.06 1.92 1.92L6.92 19z";
 const ROTATE: &str = "M15.55 5.55L11 1v3.07C7.06 4.56 4 7.92 4 12s3.05 7.44 7 7.93v-2.02c-2.84-.48-5-2.94-5-5.91s2.16-5.43 5-5.91V10l4.55-4.45zM19.93 11c-.17-1.39-.72-2.73-1.62-3.89l-1.42 1.42c.54.75.88 1.6 1.02 2.47h2.02zM13 17.9v2.02c1.39-.17 2.74-.71 3.9-1.61l-1.44-1.44c-.75.54-1.59.89-2.46 1.03zm3.89-2.42l1.42 1.41c.9-1.16 1.45-2.5 1.62-3.89h-2.02c-.14.87-.48 1.72-1.02 2.48z";
 const UNDO: &str = "M12.5 8c-2.65 0-5.05.99-6.9 2.6L2 7v9h9l-3.62-3.62c1.39-1.16 3.16-1.88 5.12-1.88 3.54 0 6.55 2.31 7.6 5.5l2.37-.78C21.08 11.03 17.15 8 12.5 8z";
 const REDO: &str = "M18.4 10.6C16.55 8.99 14.15 8 11.5 8c-4.65 0-8.58 3.03-9.96 7.22L3.9 16c1.05-3.19 4.05-5.5 7.6-5.5 1.95 0 3.73.72 5.12 1.88L13 16h9V7l-3.6 3.6z";
@@ -103,6 +107,10 @@ enum Btn {
     Tool(Tool),
     Rotate,
     Color(usize),
+    /// a colour of your own: opens the picker
+    Own,
+    /// take a colour from the picture
+    Dropper,
     Size,
     Undo,
     Redo,
@@ -131,11 +139,89 @@ impl Img {
     }
 }
 
-/// One undo step: the image before it, with its clean one (only when the step changed the pixels),
-/// and the crop.
+/// One undo step: the upright image before it, with its clean one (only when the step changed the
+/// pixels), how far it was turned, and the crop.
 struct Step {
     img: Option<(Img, Rc<Img>)>,
+    deg: f32,
     crop: R,
+    want: Want,
+}
+
+/// The crop as it was chosen: turning the picture makes it smaller where it would have empty
+/// corners in it, and gives it back its size when there is room again.
+#[derive(Clone, Copy)]
+struct Want {
+    /// its middle, in the upright picture
+    c: (f32, f32),
+    size: (f32, f32),
+    /// chosen while the picture was (nearly) on its side
+    side: bool,
+}
+
+/// Between a picture and the same one turned `deg` clockwise (and as big as it needs to be then).
+#[derive(Clone, Copy)]
+struct Turn {
+    /// the upright size, and the turned one
+    w: f32,
+    h: f32,
+    bw: i32,
+    bh: i32,
+    cos: f32,
+    sin: f32,
+}
+
+impl Turn {
+    fn new(w: i32, h: i32, deg: f32) -> Turn {
+        let (sin, cos) = match quarters(deg) {
+            Some(q) => [(0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)][q],
+            None => deg.to_radians().sin_cos(),
+        };
+        let (w, h) = (w as f32, h as f32);
+        let size = |a: f32, b: f32| ((a.abs() + b.abs() - 0.01).ceil() as i32).max(1);
+        Turn { w, h, bw: size(w * cos, h * sin), bh: size(w * sin, h * cos), cos, sin }
+    }
+
+    /// A point of the upright picture, in the turned one.
+    fn on(&self, p: (f32, f32)) -> (f32, f32) {
+        let (x, y) = (p.0 - self.w / 2.0, p.1 - self.h / 2.0);
+        (self.cos * x - self.sin * y + self.bw as f32 / 2.0, self.sin * x + self.cos * y + self.bh as f32 / 2.0)
+    }
+
+    /// And back.
+    fn off(&self, p: (f32, f32)) -> (f32, f32) {
+        let (x, y) = (p.0 - self.bw as f32 / 2.0, p.1 - self.bh as f32 / 2.0);
+        (self.cos * x + self.sin * y + self.w / 2.0, self.cos * y - self.sin * x + self.h / 2.0)
+    }
+
+    /// How far inside the picture a point of the turned one is (negative: outside).
+    fn depth(&self, p: (f32, f32)) -> f32 {
+        let (u, v) = self.off(p);
+        u.min(self.w - u).min(v).min(self.h - v)
+    }
+}
+
+/// How many quarter turns an angle is, when it is a whole number of them.
+fn quarters(deg: f32) -> Option<usize> {
+    let q = (deg / 90.0).round();
+    ((deg - q * 90.0).abs() < 1e-3).then(|| q.rem_euclid(4.0) as usize)
+}
+
+/// The same angle, from just above -180 to 180.
+fn norm(deg: f32) -> f32 {
+    let d = deg.rem_euclid(360.0);
+    if d > 180.0 { d - 360.0 } else { d }
+}
+
+/// The dial being turned.
+struct Spin {
+    /// the mouse's angle around the dial, and how far it has turned it in all (not yet snapped)
+    at: f32,
+    deg: f32,
+    /// the angle, crop, chosen crop and centre it started with
+    from: (f32, R, Want, (f32, f32)),
+    /// the upright picture about as big as it is shown: what turns under the mouse
+    small: Img,
 }
 
 /// What a crop drag holds: edges (left, top, right, bottom), or the whole box.
@@ -170,6 +256,22 @@ struct Aim {
     left: (i32, i32, f32, (f32, f32)),
 }
 
+/// The colour picker while it is open.
+struct Picker {
+    /// hue, saturation and brightness, 0..1: kept here because black and grey have no hue
+    hsv: (f32, f32, f32),
+    grip: Option<Grip>,
+    /// the start of a code being typed
+    typed: String,
+}
+
+/// What of the picker is being dragged: the square, or the bar with the hues.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Grip {
+    Square,
+    Hue,
+}
+
 struct Ed {
     hwnd: HWND,
     id: u64,
@@ -180,8 +282,16 @@ struct Ed {
     clean: Rc<Img>,
     /// the image as it was when the eraser went down
     before: Option<Img>,
+    /// turned with the dial: how far, and the upright picture and its clean one. `img` and `clean`
+    /// are made from those, and whatever is drawn is drawn in those too
+    deg: f32,
+    up: Option<(Img, Rc<Img>)>,
+    spin: Option<Spin>,
+    /// when the wheel last turned the dial: its notches are one undo step
+    spun: Option<f64>,
     /// what will be kept, in image pixels; applied only when copying or saving
     crop: R,
+    want: Want,
     crop_drag: Option<CropDrag>,
     undo: Vec<Step>,
     redo: Vec<Step>,
@@ -189,6 +299,11 @@ struct Ed {
     /// the last tool that draws in a colour: picking a colour goes back to it
     shape: Tool,
     color: usize,
+    /// the colour made with the picker or taken from a picture, if there ever was one
+    own: Option<Col>,
+    picker: Option<Picker>,
+    /// the next click takes the colour under the mouse
+    dropper: bool,
     /// 1 = fitted to the window
     zoom: f32,
     /// the image point in the middle of the canvas area (used while the image is bigger than it)
@@ -213,6 +328,8 @@ struct Ed {
     base_key: u64,
     /// the dragged points so far (image coordinates)
     drag: Vec<(f32, f32)>,
+    /// where the eraser has been
+    rubbed: Vec<((f32, f32), (f32, f32))>,
     /// where the mouse is in the window: the eraser shows its size there
     mouse: Option<(i32, i32)>,
     hot: Option<Btn>,
@@ -252,7 +369,7 @@ fn top_h(s: f64) -> i32 {
     (34.0 * s) as i32
 }
 /// The narrowest it opens (dip): the toolbar, with room for the text in it.
-const TOOLBAR_W: f64 = 980.0;
+const TOOLBAR_W: f64 = 1006.0;
 /// The editor opens at most this high (dip); maximised it fills the screen.
 const HEIGHT_MAX: f64 = 800.0;
 fn cut(a: R, b: R) -> R {
@@ -268,9 +385,348 @@ fn area(w: i32, h: i32, s: f64) -> R {
     R { l: p, t: top_h(s), r: w - p, b: h - p - tb_h(s) - p / 2 }
 }
 
-/// The scale that fits the image in the canvas area (never above 1:1).
+/// From the upright picture to the one that is shown.
+fn turn(e: &Ed) -> Turn {
+    match &e.up {
+        Some(u) => Turn::new(u.0.w, u.0.h, e.deg),
+        None => Turn::new(e.img.w, e.img.h, 0.0),
+    }
+}
+
+/// The size of the picture as it is turned now.
+fn dims(e: &Ed) -> (i32, i32) {
+    let t = turn(e);
+    (t.bw, t.bh)
+}
+
+/// The scale that fits a w x h image in the canvas area, between the dial's two sides (never
+/// above 1:1).
+fn fit_in(w: i32, h: i32, a: R, s: f64) -> f32 {
+    ((a.w() as f32 - 2.0 * DIAL_ROOM * s as f32) / w as f32).min(a.h() as f32 / h as f32).min(1.0)
+}
+
 fn fit(e: &Ed, a: R) -> f32 {
-    (a.w() as f32 / e.img.w as f32).min(a.h() as f32 / e.img.h as f32).min(1.0)
+    let (w, h) = dims(e);
+    fit_in(w, h, a, e.scale)
+}
+
+// ---------- the dial ----------
+
+/// Its marks are this long, and the angle beside them this wide (dip).
+const MARK: f32 = 18.0;
+const ANGLE_W: f32 = 48.0;
+/// From the picture (its corners, as it turns) to the marks.
+const DIAL_GAP: f32 = 16.0;
+/// What it needs on both sides of the picture.
+const DIAL_ROOM: f32 = MARK + ANGLE_W + DIAL_GAP;
+/// Closer than this (degrees) to a quarter turn, it is one.
+const SNAP: f32 = 1.2;
+
+/// A big circle around the picture, of which there is only room for the left and right side: its
+/// middle, and the radius up to its marks.
+struct Dial {
+    c: (f32, f32),
+    r: f32,
+    a: R,
+}
+
+/// The dial in a w x h window. None while the picture, zoomed in, is where it would be.
+fn dial(e: &Ed, w: i32, h: i32) -> Option<Dial> {
+    let a = area(w, h, e.scale);
+    let s = e.scale as f32;
+    // (as big at every angle: it must not move under the mouse that turns it)
+    let (iw, ih) = e.up.as_ref().map_or((e.img.w, e.img.h), |u| (u.0.w, u.0.h));
+    let half = (iw as f32).hypot(ih as f32) / 2.0 * fit_in(iw, ih, a, e.scale);
+    let r = (half + DIAL_GAP * s).max(a.h() as f32 * 0.85).min(a.w() as f32 / 2.0 - (MARK + ANGLE_W) * s);
+    let (v, _) = view(e, w, h);
+    (v.w() as f32 / 2.0 <= r).then_some(Dial { c: ((a.l + a.r) as f32 / 2.0, (a.t + a.b) as f32 / 2.0), r, a })
+}
+
+impl Dial {
+    /// How much is seen of it at height `y`: it fades away towards the toolbar and the top.
+    fn seen(&self, y: f32) -> f32 {
+        let to_edge = (self.a.h() as f32 / 2.0 - (y - self.c.1).abs()) / (self.a.h() as f32 * 0.3);
+        let t = to_edge.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    fn angle(&self, x: i32, y: i32) -> f32 {
+        (y as f32 - self.c.1).atan2(x as f32 - self.c.0).to_degrees()
+    }
+
+    /// On the marks (or close to them, where they can be seen).
+    fn hit(&self, x: i32, y: i32, s: f64) -> bool {
+        let s = s as f32;
+        let d = (x as f32 - self.c.0).hypot(y as f32 - self.c.1) - self.r;
+        within(&self.a, x, y) && d > -4.0 * s && d < (MARK + 8.0) * s && self.seen(y as f32) > 0.1
+    }
+
+    /// Where the angle is written.
+    fn label(&self, s: f64) -> R {
+        let l = (self.c.0 + self.r + MARK * s as f32) as i32;
+        let half = (12.0 * s) as i32;
+        R { l, t: self.c.1 as i32 - half, r: l + (ANGLE_W as f64 * s) as i32, b: self.c.1 as i32 + half }
+    }
+}
+
+/// The marks are this far apart (degrees): the closest there is room for on a radius of `r` dip.
+fn mark_step(r: f32) -> f32 {
+    [1.0, 2.0, 5.0].into_iter().find(|d: &f32| d.to_radians() * r >= 9.0).unwrap_or(10.0)
+}
+
+unsafe fn draw_dial(e: &Ed, d: &Dial, back: &Back) {
+    let cv = back.canvas();
+    let s = e.scale as f32;
+    let on = e.spin.is_some() || (e.drag.is_empty() && e.crop_drag.is_none() && e.mouse.is_some_and(|m| d.hit(m.0, m.1, e.scale)));
+    let step = mark_step(d.r / s);
+    let n = (360.0 / step) as i32;
+    for i in 0..n {
+        let deg = i as f32 * step;
+        let (sin, cos) = (deg + e.deg).to_radians().sin_cos();
+        let y = d.c.1 + sin * d.r;
+        let a = d.seen(y);
+        if a <= 0.01 || cos.abs() * d.r > d.a.w() as f32 / 2.0 {
+            continue;
+        }
+        // a longer one every ten degrees, and the one that is at the angle when it is straight
+        let long = i % (10.0 / step) as i32 == 0;
+        let (from, to) = (d.r + if long { 0.0 } else { 5.0 * s }, d.r + MARK * s - if long { 0.0 } else { 3.0 * s });
+        let (col, lw) = if i == 0 { (COLORS[1], 2.5) } else { (c(255, 255, 255), if long { 2.0 } else { 1.5 }) };
+        let a = a * if i == 0 { 1.0 } else { (if long { 0.8 } else { 0.4 }) + if on { 0.2 } else { 0.0 } };
+        cv.line(d.c.0 + cos * from, d.c.1 + sin * from, d.c.0 + cos * to, d.c.1 + sin * to, lw * s, col, a);
+    }
+    let r = d.label(e.scale);
+    let on = e.deg != 0.0 && e.mouse.is_some_and(|m| within(&r, m.0, m.1));
+    text(back.dc, e.font, &angle_text(e.deg), r, if on { c(255, 255, 255) } else { TEXT }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+}
+
+/// "0°", "-12.5°".
+fn angle_text(deg: f32) -> String {
+    let d = (deg * 10.0).round() / 10.0;
+    format!("{}°", if d == 0.0 { 0.0 } else { d }) // (no "-0")
+}
+
+/// Turn the picture to `deg`, as far as how it is shown goes: what is in the middle stays there,
+/// and the crop goes along. The image itself comes after that (`remake`).
+fn aim_at(e: &mut Ed, deg: f32) {
+    let mid = turn(e).off(e.center);
+    e.deg = norm(deg);
+    let t = turn(e);
+    e.center = t.on(mid);
+    e.crop = crop_for(&e.want, &t, e.deg);
+    e.dirty_disp = true;
+}
+
+/// The angle a dial turned to `raw` gives: whole tenths, a quarter turn when it is close to one,
+/// and only every 15 degrees with `coarse` (Shift).
+fn snapped(raw: f32, coarse: bool) -> f32 {
+    let near = (raw / 90.0).round() * 90.0;
+    norm(if coarse {
+        (raw / 15.0).round() * 15.0
+    } else if (raw - near).abs() < SNAP {
+        near
+    } else {
+        (raw * 10.0).round() / 10.0
+    })
+}
+
+/// The dial is taken hold of, by the mouse at `at` degrees.
+fn start_spin(e: &mut Ed, w: i32, h: i32, at: f32) {
+    let k = view(e, w, h).1.min(1.0);
+    if e.up.is_none() {
+        e.up = Some((e.img.clone(), e.clean.clone()));
+    }
+    let up = &e.up.as_ref().unwrap().0;
+    let r = R { l: 0, t: 0, r: ((up.w as f32 * k).round() as i32).max(1), b: ((up.h as f32 * k).round() as i32).max(1) };
+    let small = Img { px: shown(up, r, r), w: r.r, h: r.b };
+    e.spin = Some(Spin { at, deg: e.deg, from: (e.deg, e.crop, e.want, e.center), small });
+}
+
+/// The mouse went on to `at` degrees.
+fn spin_to(e: &mut Ed, at: f32, coarse: bool) {
+    let Some(s) = e.spin.as_mut() else { return };
+    s.deg += norm(at - s.at);
+    s.at = at;
+    let deg = snapped(s.deg, coarse);
+    if deg != e.deg {
+        aim_at(e, deg);
+    }
+}
+
+/// The dial is let go: the image is turned for real.
+fn end_spin(e: &mut Ed) {
+    let Some(s) = e.spin.take() else { return };
+    let (deg, crop, want, _) = s.from;
+    e.dirty_disp = true;
+    if e.deg == deg {
+        (e.crop, e.center) = (crop, s.from.3);
+        if deg == 0.0 {
+            e.up = None;
+        }
+        return;
+    }
+    record(e, Step { img: None, deg, crop, want });
+    remake(e);
+}
+
+/// Turn it to `deg` at once.
+fn spin_at_once(e: &mut Ed, deg: f32) {
+    let s = Step { img: None, deg: e.deg, crop: e.crop, want: e.want };
+    if e.up.is_none() {
+        e.up = Some((e.img.clone(), e.clean.clone()));
+    }
+    aim_at(e, deg);
+    if e.deg != s.deg {
+        record(e, s);
+    }
+    remake(e);
+}
+
+/// The wheel turned `d` notches on the dial: a degree each.
+fn scroll_dial(e: &mut Ed, d: f32) {
+    let now = now_ms();
+    let on = e.spun.is_some_and(|t| now - t < 800.0);
+    let was = e.deg;
+    let deg = if d.abs() >= 1.0 { (e.deg + d.round()).round() } else { ((e.deg + d) * 10.0).round() / 10.0 };
+    spin_at_once(e, deg);
+    if e.deg != was {
+        if on {
+            e.undo.pop(); // the step before it goes back to where the wheel began
+        }
+        e.spun = Some(now);
+    }
+}
+
+/// Make `img` and `clean` again from the upright picture, at the angle it has now.
+fn remake(e: &mut Ed) {
+    e.dirty_disp = true;
+    if e.deg == 0.0 {
+        if let Some(u) = e.up.take() {
+            (e.img, e.clean) = u;
+        }
+    } else if let Some(u) = &e.up {
+        e.img = turned(&u.0, e.deg);
+        // (nothing drawn: the same picture)
+        e.clean = Rc::new(if u.0.px == u.1.px { e.img.clone() } else { turned(&u.1, e.deg) });
+    }
+}
+
+/// The crop `r` of a picture turned as `t`, as something that can be turned along.
+fn want_of(r: R, t: &Turn, deg: f32) -> Want {
+    Want { c: t.off(((r.l + r.r) as f32 / 2.0, (r.t + r.b) as f32 / 2.0)), size: (r.w() as f32, r.h() as f32), side: on_side(deg) }
+}
+
+fn on_side(deg: f32) -> bool {
+    (deg / 90.0).round() as i32 % 2 != 0
+}
+
+/// The chosen crop on the picture turned as `t`: around the same spot in it, in the same shape,
+/// and as big as it was unless that has empty corners in it.
+fn crop_for(want: &Want, t: &Turn, deg: f32) -> R {
+    let (w, h) = if on_side(deg) == want.side { want.size } else { (want.size.1, want.size.0) };
+    // how far its corners are from its middle, along the upright picture's sides
+    let (u, v) = ((w * t.cos.abs() + h * t.sin.abs()) / 2.0, (w * t.sin.abs() + h * t.cos.abs()) / 2.0);
+    let k = (want.c.0.min(t.w - want.c.0) / u).min(want.c.1.min(t.h - want.c.1) / v).min(1.0);
+    let c = t.on(want.c);
+    let e = 0.02;
+    let r = R {
+        l: ((c.0 - w * k / 2.0 - e).ceil() as i32).max(0),
+        t: ((c.1 - h * k / 2.0 - e).ceil() as i32).max(0),
+        r: ((c.0 + w * k / 2.0 + e).floor() as i32).min(t.bw),
+        b: ((c.1 + h * k / 2.0 + e).floor() as i32).min(t.bh),
+    };
+    if r.w() < 4 || r.h() < 4 { R { l: 0, t: 0, r: t.bw, b: t.bh } } else { r }
+}
+
+/// The colour of a picture at a point in it, between the pixels around that: alpha, and the
+/// colours times it.
+fn sample(img: &Img, u: f32, v: f32) -> [f32; 4] {
+    let (u, v) = ((u - 0.5).clamp(0.0, (img.w - 1) as f32), (v - 0.5).clamp(0.0, (img.h - 1) as f32));
+    let (x, y) = (u as i32, v as i32);
+    let (fx, fy) = (u - x as f32, v - y as f32);
+    let i = (y * img.w + x) as usize;
+    let right = (x + 1 < img.w) as usize;
+    let down = if y + 1 < img.h { img.w as usize } else { 0 };
+    let px = [img.px[i], img.px[i + right], img.px[i + down], img.px[i + down + right]];
+    let part = [(1.0 - fx) * (1.0 - fy), fx * (1.0 - fy), (1.0 - fx) * fy, fx * fy];
+    if px.iter().all(|p| p >> 24 == 255) {
+        let ch = |sh: u32| (0..4).map(|k| ((px[k] >> sh) & 255) as f32 * part[k]).sum::<f32>() * 255.0;
+        return [255.0, ch(16), ch(8), ch(0)];
+    }
+    let mut s = [0f32; 4];
+    for (p, q) in px.into_iter().zip(part) {
+        let a = (p >> 24) as f32 * q;
+        s[0] += a;
+        for (i, sh) in [16u32, 8, 0].into_iter().enumerate() {
+            s[i + 1] += ((p >> sh) & 255) as f32 * a;
+        }
+    }
+    s
+}
+
+/// Fill `w` wide rows with `f(x, y)`, spread over the processor's cores.
+fn by_rows(w: i32, h: i32, f: impl Fn(i32, i32) -> u32 + Sync) -> Vec<u32> {
+    let mut out = vec![0u32; (w * h) as usize];
+    if out.is_empty() {
+        return out;
+    }
+    let n = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8) as i32;
+    let rows = (h / n + 1).max(16);
+    std::thread::scope(|s| {
+        for (i, part) in out.chunks_mut((rows * w) as usize).enumerate() {
+            let f = &f;
+            s.spawn(move || {
+                for (j, p) in part.iter_mut().enumerate() {
+                    *p = f(j as i32 % w, i as i32 * rows + j as i32 / w);
+                }
+            });
+        }
+    });
+    out
+}
+
+/// The picture turned `deg` clockwise, see-through around it.
+fn turned(img: &Img, deg: f32) -> Img {
+    if let Some(q) = quarters(deg) {
+        return (0..q).fold(img.clone(), |i, _| rotate(&i));
+    }
+    let t = Turn::new(img.w, img.h, deg);
+    let px = by_rows(t.bw, t.bh, |x, y| {
+        let p = (x as f32 + 0.5, y as f32 + 0.5);
+        let cov = (t.depth(p) + 0.5).min(1.0);
+        if cov <= 0.0 {
+            return 0;
+        }
+        let (u, v) = t.off(p);
+        let s = sample(img, u, v);
+        let a = (s[0] * cov).round() as u32;
+        if a == 0 {
+            return 0;
+        }
+        let ch = |i: usize| (s[i] / s[0]).round().min(255.0) as u32;
+        a.min(255) << 24 | ch(1) << 16 | ch(2) << 8 | ch(3)
+    });
+    Img { px, w: t.bw, h: t.bh }
+}
+
+/// The part `vis` of the picture over `vr` while the dial turns it, made from the small one.
+fn spinning(small: &Img, t: Turn, vr: R, vis: R, k: f32) -> Vec<u32> {
+    let (qx, qy) = (small.w as f32 / t.w, small.h as f32 / t.h);
+    by_rows(vis.w().max(0), vis.h().max(0), |x, y| {
+        let p = (((x + vis.l - vr.l) as f32 + 0.5) / k, ((y + vis.t - vr.t) as f32 + 0.5) / k);
+        let cov = (t.depth(p) * k + 0.5).clamp(0.0, 1.0);
+        if cov <= 0.0 {
+            return WELL;
+        }
+        let (u, v) = t.off(p);
+        let s = sample(small, u * qx, v * qy);
+        let chk = checker(x, y) as f32;
+        let ch = |i: usize, sh: u32| {
+            let pic = (s[i] + chk * (255.0 - s[0])) / 255.0;
+            (pic * cov + ((WELL >> sh) & 255) as f32 * (1.0 - cov)).round().clamp(0.0, 255.0) as u32
+        };
+        c(ch(1, 16), ch(2, 8), ch(3, 0))
+    })
 }
 
 /// Zoomed in, there is empty space around the image to move into: with it, it is this many times
@@ -281,7 +737,8 @@ const ROOM: f32 = 2.0;
 fn view(e: &Ed, w: i32, h: i32) -> (R, f32) {
     let a = area(w, h, e.scale);
     let k = fit(e, a) * e.zoom;
-    let (dw, dh) = (((e.img.w as f32 * k).round() as i32).max(1), ((e.img.h as f32 * k).round() as i32).max(1));
+    let (iw, ih) = dims(e);
+    let (dw, dh) = (((iw as f32 * k).round() as i32).max(1), ((ih as f32 * k).round() as i32).max(1));
     let place = |lo: i32, hi: i32, d: i32, c: f32| {
         let v = hi - lo;
         if e.zoom <= 1.0 {
@@ -357,7 +814,12 @@ fn toolbar(w: i32, h: i32, s: f64) -> Vec<(R, Btn)> {
         let (cx, cy) = (x + (i % COLOR_COLS) as i32 * sw, t + (bh - 2 * sw) / 2 + (i / COLOR_COLS) as i32 * sw);
         v.push((R { l: cx, t: cy, r: cx + sw, b: cy + sw }, Btn::Color(i)));
     }
-    x += COLOR_COLS as i32 * sw + gap / 2;
+    x += COLOR_COLS as i32 * sw + (4.0 * s) as i32;
+    for (i, btn) in [Btn::Own, Btn::Dropper].into_iter().enumerate() {
+        let cy = t + (bh - 2 * sw) / 2 + i as i32 * sw;
+        v.push((R { l: x, t: cy, r: x + sw, b: cy + sw }, btn));
+    }
+    x += sw + gap / 2;
     v.push((cell(x, b), Btn::Tool(Tool::Pixel)));
     x += b + gap;
     v.push((cell(x, (120.0 * s) as i32), Btn::Size));
@@ -484,12 +946,16 @@ unsafe fn open_img(id: u64, img: Img, clean: Option<Img>) {
     let scale = mons.get(mi).map(|m| m.dpi as f64 / 96.0).unwrap_or(1.0).max(1.0);
     // as big as the image needs (up to most of the screen), never narrower than the toolbar
     let (p, bh) = (pad(scale), tb_h(scale));
-    let maxw = (mon.w() as f64 * 0.88) as i32 - 2 * p;
+    let sides = (2.0 * DIAL_ROOM as f64 * scale) as i32;
+    let maxw = (mon.w() as f64 * 0.88) as i32 - 2 * p - sides;
     let chrome = top_h(scale) + bh + p + p / 2;
     let maxh = (mon.h() as f64 * 0.86).min(HEIGHT_MAX * scale) as i32 - chrome;
     let k = (maxw as f32 / iw as f32).min(maxh as f32 / ih as f32).min(1.0);
     let toolbar_w = (TOOLBAR_W * scale) as i32;
-    let w = ((iw as f32 * k) as i32 + 2 * p).max(toolbar_w).min(mon.w());
+    // (wide enough for the dial to go around its corners, if the screen is)
+    let round = ((iw as f32).hypot(ih as f32) * k) as i32;
+    let w = (round + sides).min(maxw + sides).max((iw as f32 * k) as i32 + sides) + 2 * p;
+    let w = w.max(toolbar_w).min(mon.w());
     let h = ((ih as f32 * k) as i32 + chrome).max((440.0 * scale) as i32);
     let (x, y) = (mon.l + (mon.w() - w) / 2, mon.t + (mon.h() - h) / 2);
     let hinst: HINSTANCE = windows::Win32::System::LibraryLoader::GetModuleHandleW(None).map(|m| m.into()).unwrap_or_default();
@@ -514,7 +980,12 @@ unsafe fn new_ed(hwnd: HWND, id: u64, scale: f64, img: Img, clean: Option<Img>) 
         hwnd,
         id,
         scale,
+        deg: 0.0,
+        up: None,
+        spin: None,
+        spun: None,
         crop: full(&img),
+        want: want_of(full(&img), &Turn::new(img.w, img.h, 0.0), 0.0),
         zoom: 1.0,
         center: (img.w as f32 / 2.0, img.h as f32 / 2.0),
         aim: None,
@@ -528,6 +999,9 @@ unsafe fn new_ed(hwnd: HWND, id: u64, scale: f64, img: Img, clean: Option<Img>) 
         tool: Tool::Pen,
         shape: Tool::Pen,
         color: 1,
+        own: None,
+        picker: None,
+        dropper: false,
         size: sizes[0],
         sizes,
         slider_drag: false,
@@ -538,6 +1012,7 @@ unsafe fn new_ed(hwnd: HWND, id: u64, scale: f64, img: Img, clean: Option<Img>) 
         base: Vec::new(),
         base_key: 0,
         drag: Vec::new(),
+        rubbed: Vec::new(),
         mouse: None,
         hot: None,
         done: None,
@@ -549,6 +1024,248 @@ unsafe fn new_ed(hwnd: HWND, id: u64, scale: f64, img: Img, clean: Option<Img>) 
         font_small: make_font((12.0 * scale) as i32, 400),
         tracking: false,
     }
+}
+
+// ---------- a colour of your own ----------
+
+/// The colour that is drawn in.
+fn ink(e: &Ed) -> Col {
+    COLORS.get(e.color).copied().or(e.own).unwrap_or(COLORS[1])
+}
+
+fn hsv_of(col: Col) -> (f32, f32, f32) {
+    let [r, g, b] = [16, 8, 0].map(|s| ((col >> s) & 255) as f32 / 255.0);
+    let (hi, lo) = (r.max(g).max(b), r.min(g).min(b));
+    let d = hi - lo;
+    let h = if d == 0.0 {
+        0.0
+    } else if hi == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if hi == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h / 6.0, if hi == 0.0 { 0.0 } else { d / hi }, hi)
+}
+
+fn of_hsv((h, s, v): (f32, f32, f32)) -> Col {
+    let ch = |n: f32| {
+        let k = (n + h * 6.0).rem_euclid(6.0);
+        ((v - v * s * k.min(4.0 - k).clamp(0.0, 1.0)) * 255.0).round() as u32
+    };
+    c(ch(5.0), ch(3.0), ch(1.0))
+}
+
+/// The picker's parts, above its button: all of it, the square (more colour to the right, brighter
+/// to the top), the bar with the hues, and the row with the colour and its code.
+fn picker_parts(w: i32, h: i32, s: f64) -> [R; 4] {
+    let d = |v: f64| (v * s) as i32;
+    let own = toolbar(w, h, s).into_iter().find(|b| b.1 == Btn::Own).map(|b| b.0).unwrap_or_default();
+    let (pw, ph) = (d(236.0), d(232.0));
+    let b = area(w, h, s).b - d(2.0);
+    let l = ((own.l + own.r - pw) / 2).min(w - pad(s) - pw).max(pad(s));
+    let all = R { l, t: b - ph, r: l + pw, b };
+    let p = d(12.0);
+    let square = R { l: l + p, t: all.t + p, r: all.r - p, b: all.t + p + d(146.0) };
+    let hue = R { t: square.b + d(10.0), b: square.b + d(24.0), ..square };
+    let row = R { t: hue.b + d(10.0), b: all.b - p, ..square };
+    [all, square, hue, row]
+}
+
+/// (x, y) is on the open picker.
+fn on_picker(e: &Ed, w: i32, h: i32, x: i32, y: i32) -> bool {
+    e.picker.is_some() && within(&picker_parts(w, h, e.scale)[0], x, y)
+}
+
+/// Draw in `col` from now on.
+fn use_own(e: &mut Ed, col: Col) {
+    e.own = Some(col);
+    e.color = OWN;
+    take(e, e.shape);
+}
+
+fn open_picker(e: &mut Ed) {
+    e.dropper = false;
+    // (the first time it starts at the colour in use)
+    let col = e.own.unwrap_or(ink(e));
+    use_own(e, col);
+    e.picker = Some(Picker { hsv: hsv_of(col), grip: None, typed: String::new() });
+}
+
+/// The mouse went down on the picker, or moved with it down.
+fn drag_picker(e: &mut Ed, w: i32, h: i32, x: i32, y: i32, down: bool) {
+    let [_, square, hue, _] = picker_parts(w, h, e.scale);
+    let Some(p) = e.picker.as_mut() else { return };
+    if down {
+        // (a bit of slack around the bar, it is not high)
+        let m = (4.0 * e.scale) as i32;
+        p.grip = if within(&square, x, y) {
+            Some(Grip::Square)
+        } else if within(&R { l: hue.l - m, t: hue.t - m, r: hue.r + m, b: hue.b + m }, x, y) {
+            Some(Grip::Hue)
+        } else {
+            None
+        };
+    }
+    let part = |v: i32, lo: i32, hi: i32| ((v - lo) as f32 / (hi - 1 - lo) as f32).clamp(0.0, 1.0);
+    match p.grip {
+        Some(Grip::Square) => (p.hsv.1, p.hsv.2) = (part(x, square.l, square.r), 1.0 - part(y, square.t, square.b)),
+        Some(Grip::Hue) => p.hsv.0 = part(x, hue.l, hue.r),
+        None => return,
+    }
+    p.typed.clear();
+    let col = of_hsv(p.hsv);
+    use_own(e, col);
+}
+
+/// A key while the picker is open: a colour code can be typed. False when the key isn't for that.
+fn picker_key(e: &mut Ed, key: u16) -> bool {
+    let Some(p) = e.picker.as_mut() else { return false };
+    let ch = match key {
+        k if k == VK_RETURN.0 => {
+            e.picker = None;
+            return true;
+        }
+        k if k == VK_BACK.0 => {
+            p.typed.pop();
+            return true;
+        }
+        0x30..=0x39 | 0x41..=0x46 => key as u8 as char,
+        0x60..=0x69 => (key as u8 - 0x30) as char, // the number pad
+        _ => return false,
+    };
+    p.typed.push(ch);
+    if p.typed.len() == 6 {
+        let col = u32::from_str_radix(&p.typed, 16).unwrap_or(0);
+        p.typed.clear();
+        p.hsv = hsv_of(col);
+        use_own(e, col);
+    }
+    true
+}
+
+/// The image pixel under the mouse, if it is on the image.
+fn pixel_at(e: &Ed, w: i32, h: i32, x: i32, y: i32) -> Option<(i32, i32)> {
+    let (vr, k) = view(e, w, h);
+    let p = (((x - vr.l) as f32 + 0.5) / k, ((y - vr.t) as f32 + 0.5) / k);
+    let p = (p.0.floor() as i32, p.1.floor() as i32);
+    (within(&area(w, h, e.scale), x, y) && within(&full(&e.img), p.0, p.1)).then_some(p)
+}
+
+/// The colour of an image pixel; none where the picture is see-through.
+fn color_at(img: &Img, (x, y): (i32, i32)) -> Option<Col> {
+    if !within(&full(img), x, y) {
+        return None;
+    }
+    let p = img.px[(y * img.w + x) as usize];
+    (p >> 24 >= 128).then_some(p & 0xFF_FFFF)
+}
+
+/// The dropper was clicked at (x, y): beside the picture it stays in hand.
+fn drop_at(e: &mut Ed, w: i32, h: i32, x: i32, y: i32) {
+    if let Some(col) = pixel_at(e, w, h, x, y).and_then(|p| color_at(&e.img, p)) {
+        e.dropper = false;
+        use_own(e, col);
+    }
+}
+
+fn code(col: Col) -> String {
+    format!("#{:06X}", col & 0xFF_FFFF)
+}
+
+/// All the hues around the middle of `r`, with round corners.
+fn rainbow(cv: &crate::canvas::Canvas, r: R, rad: f32) {
+    let (cx, cy) = ((r.l + r.r) as f32 / 2.0, (r.t + r.b) as f32 / 2.0);
+    let (hw, hh) = (r.w() as f32 / 2.0 - rad, r.h() as f32 / 2.0 - rad);
+    for y in r.t..r.b {
+        for x in r.l..r.r {
+            let (dx, dy) = (x as f32 + 0.5 - cx, y as f32 + 0.5 - cy);
+            let out = (dx.abs() - hw).max(0.0).hypot((dy.abs() - hh).max(0.0)) - rad;
+            let h = dy.atan2(dx) / std::f32::consts::TAU;
+            cv.blend(x, y, of_hsv((h.rem_euclid(1.0), 0.85, 1.0)), (0.5 - out).clamp(0.0, 1.0));
+        }
+    }
+}
+
+unsafe fn draw_picker(e: &Ed, p: &Picker, w: i32, h: i32, back: &Back) {
+    let s = e.scale;
+    let sf = s as f32;
+    let cv = back.canvas();
+    let [all, square, hue, row] = picker_parts(w, h, s);
+    let col = ink(e);
+    let m = (sf.round() as i32).max(1);
+    cv.rrect(all, 8.0 * sf, EDGE, 1.0);
+    cv.rrect(R { l: all.l + m, t: all.t + m, r: all.r - m, b: all.b - m }, 8.0 * sf - m as f32, BG, 1.0);
+    let part = |v: i32, lo: i32, hi: i32| (v - lo) as f32 / (hi - 1 - lo) as f32;
+    for y in square.t..square.b {
+        for x in square.l..square.r {
+            cv.blend(x, y, of_hsv((p.hsv.0, part(x, square.l, square.r), 1.0 - part(y, square.t, square.b))), 1.0);
+        }
+    }
+    for x in hue.l..hue.r {
+        cv.fill(R { l: x, r: x + 1, ..hue }, of_hsv((part(x, hue.l, hue.r), 1.0, 1.0)));
+    }
+    let knob = |x: f32, y: f32, col: Col| {
+        cv.disc(x, y, 8.0 * sf, c(0, 0, 0), 0.6);
+        cv.disc(x, y, 7.0 * sf, c(255, 255, 255), 1.0);
+        cv.disc(x, y, 5.0 * sf, col, 1.0);
+    };
+    knob(lerp(square.l as f32, square.r as f32, p.hsv.1), lerp(square.b as f32, square.t as f32, p.hsv.2), col);
+    knob(lerp(hue.l as f32, hue.r as f32, p.hsv.0), (hue.t + hue.b) as f32 / 2.0, of_hsv((p.hsv.0, 1.0, 1.0)));
+    let sw = R { r: row.l + row.h(), ..row };
+    cv.rrect(sw, 5.0 * sf, c(120, 120, 120), 1.0);
+    cv.rrect(R { l: sw.l + m, t: sw.t + m, r: sw.r - m, b: sw.b - m }, 5.0 * sf - m as f32, col, 1.0);
+    let field = R { l: sw.r + (8.0 * s) as i32, r: sw.r + (92.0 * s) as i32, ..row };
+    cv.rrect(field, 5.0 * sf, WELL, 1.0);
+    let left = DT_LEFT | DT_VCENTER | DT_SINGLELINE;
+    let txt = if p.typed.is_empty() { code(col) } else { format!("#{}|", p.typed) };
+    text(back.dc, e.font, &txt, R { l: field.l + (10.0 * s) as i32, ..field }, TEXT, left);
+    text(back.dc, e.font_small, "or type a code", R { l: field.r + (8.0 * s) as i32, r: all.r, ..row }, DIM, left);
+}
+
+/// The pixels around the mouse, big, with the one a click takes in the middle.
+unsafe fn draw_loupe(e: &Ed, w: i32, h: i32, (x, y): (i32, i32), back: &Back) {
+    const N: i32 = 11;
+    let Some(p) = pixel_at(e, w, h, x, y) else { return };
+    let s = e.scale;
+    let sf = s as f32;
+    let cv = back.canvas();
+    let cell = (9.0 * s).round() as i32;
+    let (m, side, foot) = ((2.0 * s).round() as i32, N * cell, (26.0 * s) as i32);
+    let (bw, bh) = (side + 2 * m, side + 2 * m + foot);
+    let off = (18.0 * s) as i32;
+    // below right of the mouse, or on the other side where there is no room
+    let a = area(w, h, s);
+    let l = if x + off + bw <= a.r { x + off } else { x - off - bw };
+    let t = if y + off + bh <= a.b { y + off } else { y - off - bh };
+    cv.rrect(R { l, t, r: l + bw, b: t + bh }, 6.0 * sf, EDGE, 1.0);
+    cv.rrect(R { l: l + 1, t: t + 1, r: l + bw - 1, b: t + bh - 1 }, 6.0 * sf - 1.0, BG, 1.0);
+    for j in 0..N {
+        for i in 0..N {
+            let col = color_at(&e.img, (p.0 + i - N / 2, p.1 + j - N / 2)).unwrap_or(WELL);
+            let (cl, ct) = (l + m + i * cell, t + m + j * cell);
+            cv.fill(R { l: cl, t: ct, r: cl + cell, b: ct + cell }, col);
+        }
+    }
+    let (cl, ct) = (l + m + N / 2 * cell, t + m + N / 2 * cell);
+    for (g, col) in [(2, c(0, 0, 0)), (1, c(255, 255, 255))] {
+        let r = R { l: cl - g, t: ct - g, r: cl + cell + g, b: ct + cell + g };
+        for side in [R { b: r.t + 1, ..r }, R { t: r.b - 1, ..r }, R { r: r.l + 1, ..r }, R { l: r.r - 1, ..r }] {
+            cv.fill(side, col);
+        }
+    }
+    let col = color_at(&e.img, p);
+    let foot = R { l: l + m, t: t + 2 * m + side, r: l + bw - m, b: t + bh - m };
+    let txt = col.map_or("see-through".into(), code);
+    let sw = (14.0 * s) as i32;
+    if let Some(col) = col {
+        let ty = (foot.t + foot.b - sw) / 2;
+        let r = R { l: foot.l + (6.0 * s) as i32, t: ty, r: foot.l + (6.0 * s) as i32 + sw, b: ty + sw };
+        cv.rrect(r, 3.0 * sf, c(120, 120, 120), 1.0);
+        cv.rrect(R { l: r.l + 1, t: r.t + 1, r: r.r - 1, b: r.b - 1 }, 3.0 * sf - 1.0, col, 1.0);
+    }
+    text(back.dc, e.font_small, &txt, R { l: foot.l + if col.is_some() { (26.0 * s) as i32 } else { (6.0 * s) as i32 }, ..foot }, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 }
 
 // ---------- drawing into the image ----------
@@ -678,6 +1395,44 @@ fn pixelate(img: &mut Img, r: R, block: i32) {
     }
 }
 
+/// `pixelate` for a picture that is shown turned: `r` and its blocks are as they are seen, `img` is
+/// the upright one.
+fn pixelate_turned(img: &mut Img, t: &Turn, r: R, block: i32) {
+    let r = cut(r, R { l: 0, t: 0, r: t.bw, b: t.bh });
+    if r.w() <= 0 || r.h() <= 0 {
+        return;
+    }
+    let cols = (r.w() - 1) / block + 1;
+    let mut sums = vec![[0u64; 5]; (cols * ((r.h() - 1) / block + 1)) as usize];
+    let corners = [(r.l, r.t), (r.r, r.t), (r.l, r.b), (r.r, r.b)].map(|p| t.off((p.0 as f32, p.1 as f32)));
+    let ends = |f: fn(&(f32, f32)) -> f32, max: i32| {
+        let (lo, hi) = corners.iter().map(f).fold((f32::MAX, f32::MIN), |m, v| (m.0.min(v), m.1.max(v)));
+        ((lo.floor() as i32 - 1).max(0), (hi.ceil() as i32 + 1).min(max))
+    };
+    let (xs, ys) = (ends(|p| p.0, img.w), ends(|p| p.1, img.h));
+    let mut cells = Vec::new();
+    for y in ys.0..ys.1 {
+        for x in xs.0..xs.1 {
+            let p = t.on((x as f32 + 0.5, y as f32 + 0.5));
+            let (px, py) = (p.0.floor() as i32, p.1.floor() as i32);
+            if within(&r, px, py) {
+                let i = (y * img.w + x) as usize;
+                let cell = ((py - r.t) / block * cols + (px - r.l) / block) as usize;
+                let v = img.px[i];
+                for (k, sh) in [24u32, 16, 8, 0].into_iter().enumerate() {
+                    sums[cell][k] += ((v >> sh) & 255) as u64;
+                }
+                sums[cell][4] += 1;
+                cells.push((i, cell));
+            }
+        }
+    }
+    for (i, cell) in cells {
+        let s = &sums[cell];
+        img.px[i] = [24u32, 16, 8, 0].into_iter().enumerate().map(|(k, sh)| ((s[k] / s[4]) as u32) << sh).sum();
+    }
+}
+
 fn crop(img: &Img, r: R) -> Option<Img> {
     let r = R { l: r.l.max(0), t: r.t.max(0), r: r.r.min(img.w), b: r.b.min(img.h) };
     if r.w() < 2 || r.h() < 2 {
@@ -780,8 +1535,18 @@ fn shown(img: &Img, vr: R, vis: R) -> Vec<u32> {
     out
 }
 
-/// `shown`, with see-through parts over a light checkerboard that starts at `o`.
-fn flat(img: &Img, vr: R, vis: R, o: (i32, i32)) -> Vec<u32> {
+/// The light checkerboard behind see-through parts (every colour of it is the same grey).
+fn checker(x: i32, y: i32) -> u32 {
+    if ((x / 8) + (y / 8)) % 2 == 0 { 0xC8 } else { 0xF0 }
+}
+
+/// `shown`, with see-through parts over a light checkerboard that starts at `o`. Around a picture
+/// that is turned (`t`) there is none.
+fn flat(img: &Img, vr: R, vis: R, o: (i32, i32), t: Option<Turn>) -> Vec<u32> {
+    let around = |x: i32, y: i32| t.is_some_and(|t| {
+        let k = vr.w() as f32 / t.bw as f32;
+        t.depth(((x - vr.l) as f32 / k + 0.5 / k, (y - vr.t) as f32 / k + 0.5 / k)) * k < 1.5
+    });
     let mut px = shown(img, vr, vis);
     let dw = vis.w();
     for (i, p) in px.iter_mut().enumerate() {
@@ -790,13 +1555,18 @@ fn flat(img: &Img, vr: R, vis: R, o: (i32, i32)) -> Vec<u32> {
         if pa == 255 {
             *p &= 0x00FF_FFFF;
         } else {
-            let chk: u32 = if ((x / 8) + (y / 8)) % 2 == 0 { 0xC8 } else { 0xF0 };
+            let chk = if around(x + o.0, y + o.1) { WELL & 255 } else { checker(x, y) };
             let q = *p;
             let mix = |sh: u32| ((((q >> sh) & 255) * pa + chk * (255 - pa)) / 255) << sh;
             *p = mix(16) | mix(8) | mix(0);
         }
     }
     px
+}
+
+/// How the shown picture is turned, when it is.
+fn tilt(e: &Ed) -> Option<Turn> {
+    (e.deg != 0.0).then(|| turn(e))
 }
 
 // ---------- the window ----------
@@ -820,14 +1590,15 @@ fn width(e: &Ed) -> f32 {
 const NAMES: [(Tool, &str); 3] = [(Tool::Pen, "pen"), (Tool::Rect, "rect"), (Tool::Line, "line")];
 
 /// What is remembered for the next picture: the last tool that draws, its colour, and the size of
-/// each kind of tool in px ("line 1 3 13 22"). Not that the eraser or pixelate was in use: a new
+/// each kind of tool in px ("line 1 3 13 22"), and the colour of your own ("... EB463C"). Not that the eraser or pixelate was in use: a new
 /// picture has nothing to erase yet.
 fn brush(e: &Ed) -> String {
     let mut sizes = e.sizes;
     sizes[e.tool.kind()] = e.size;
     let name = NAMES.iter().find(|n| n.0 == e.shape).map_or("pen", |n| n.1);
     let [a, b, c] = [0, 1, 2].map(|k| px_for(k, sizes[k]));
-    format!("{name} {} {a} {b} {c}", e.color)
+    let own = e.own.map_or(String::new(), |c| format!(" {:06X}", c & 0xFF_FFFF));
+    format!("{name} {} {a} {b} {c}{own}", e.color)
 }
 
 /// Go on with a `brush`. What can't be read in it stays as it is.
@@ -836,13 +1607,17 @@ fn pick_up(e: &mut Ed, s: &str) {
     if let Some(n) = f.next().and_then(|n| NAMES.iter().find(|x| x.1 == n)) {
         (e.tool, e.shape) = (n.0, n.0);
     }
-    if let Some(c) = f.next().and_then(|c| c.parse().ok()).filter(|c| *c < COLORS.len()) {
-        e.color = c;
-    }
-    for (k, v) in f.take(3).enumerate() {
+    let color = f.next().and_then(|c| c.parse().ok());
+    for (k, v) in f.by_ref().take(3).enumerate() {
         if let Some(px) = v.parse::<f32>().ok().filter(|v| v.is_finite()) {
             e.sizes[k] = slider_for(k, px);
         }
+    }
+    if let Some(c) = f.next().filter(|c| c.len() == 6).and_then(|c| u32::from_str_radix(c, 16).ok()) {
+        e.own = Some(c);
+    }
+    if let Some(c) = color.filter(|c| *c < COLORS.len() || (*c == OWN && e.own.is_some())) {
+        e.color = c;
     }
     e.size = e.sizes[e.tool.kind()];
 }
@@ -898,25 +1673,42 @@ fn record(e: &mut Ed, s: Step) {
     }
     e.redo.clear();
     e.unsaved = true;
+    e.spun = None;
 }
 
-fn edit(e: &mut Ed, f: impl FnOnce(&Img) -> Option<Img>) {
-    if let Some(n) = f(&e.img) {
-        let old = std::mem::replace(&mut e.img, n);
-        let s = Step { img: Some((old, e.clean.clone())), crop: e.crop };
-        record(e, s);
-        e.dirty_disp = true;
-    }
+/// Change the picture: `f` gets the upright one, its clean one, and how what is seen is turned.
+fn edit(e: &mut Ed, f: impl FnOnce(&mut Img, &mut Rc<Img>, &Turn)) {
+    let t = turn(e);
+    let (img, clean) = match e.up.as_mut() {
+        Some(u) => (&mut u.0, &mut u.1),
+        None => (&mut e.img, &mut e.clean),
+    };
+    let old = (img.clone(), clean.clone());
+    f(img, clean, &t);
+    let s = Step { img: Some(old), deg: e.deg, crop: e.crop, want: e.want };
+    record(e, s);
+    remake(e);
 }
 
 /// Undo/redo: put `s` back, and return what it replaced.
 fn swap(e: &mut Ed, s: Step) -> Step {
-    let img = s.img.map(|(i, c)| (std::mem::replace(&mut e.img, i), std::mem::replace(&mut e.clean, c)));
-    if img.is_some() {
-        e.dirty_disp = true;
+    let was = Step { img: None, deg: e.deg, crop: e.crop, want: e.want };
+    if s.deg != e.deg && e.up.is_none() {
+        e.up = Some((e.img.clone(), e.clean.clone()));
     }
-    let crop = std::mem::replace(&mut e.crop, s.crop);
-    Step { img, crop }
+    let img = s.img.map(|n| match e.up.as_mut() {
+        Some(u) => std::mem::replace(u, n),
+        None => (std::mem::replace(&mut e.img, n.0), std::mem::replace(&mut e.clean, n.1)),
+    });
+    if s.deg != e.deg {
+        aim_at(e, s.deg);
+    }
+    (e.crop, e.want) = (s.crop, s.want);
+    if img.is_some() || e.deg != was.deg {
+        remake(e);
+    }
+    e.spun = None;
+    Step { img, ..was }
 }
 
 /// The picture as it will be kept: the image cut to the crop.
@@ -947,6 +1739,20 @@ fn shade(px: &mut [u32], w: i32, h: i32, r: R, col: Col, a: u32) {
             let rb = (((*p & 0xFF00FF) * ka + cr * kb) >> 8) & 0xFF00FF;
             let g = (((*p & 0x00FF00) * ka + cg * kb) >> 8) & 0x00FF00;
             *p = rb | g;
+        }
+    }
+}
+
+/// The same darkening of what is left out of a picture that is turned, but not of what is around it.
+fn dim(px: &mut [u32], w: i32, r: R, t: &Turn, vr: R, k: f32) {
+    for y in r.t..r.b {
+        for x in r.l..r.r {
+            let d = t.depth(((x - vr.l) as f32 / k + 0.5 / k, (y - vr.t) as f32 / k + 0.5 / k)) * k + 0.5;
+            if d > 0.0 {
+                let a = 256 - (154.0 * d.min(1.0)) as u32;
+                let p = &mut px[(y * w + x) as usize];
+                *p = ((*p & 0xFF00FF) * a >> 8) & 0xFF00FF | ((*p & 0x00FF00) * a >> 8) & 0x00FF00;
+            }
         }
     }
 }
@@ -1011,7 +1817,8 @@ fn end_crop(e: &mut Ed) {
         if e.crop.w() < 4 || e.crop.h() < 4 {
             e.crop = d.start; // a click, not a box
         } else if e.crop != d.start {
-            record(e, Step { img: None, crop: d.start });
+            record(e, Step { img: None, deg: e.deg, crop: d.start, want: e.want });
+            e.want = want_of(e.crop, &turn(e), e.deg);
         }
     }
 }
@@ -1036,6 +1843,9 @@ fn erase_to(e: &mut Ed, w: i32, h: i32, p: (f32, f32)) {
     }
     let from = e.drag.last().copied().unwrap_or(p);
     e.drag = vec![p];
+    if e.up.is_some() {
+        e.rubbed.push((from, p));
+    }
     let rad = width(e) / 2.0;
     let (vr, k) = view(e, w, h);
     let vis = cut(vr, area(w, h, e.scale));
@@ -1055,7 +1865,7 @@ fn erase_to(e: &mut Ed, w: i32, h: i32, p: (f32, f32)) {
     if part.w() <= 0 || part.h() <= 0 {
         return;
     }
-    let px = flat(&e.img, vr, part, (vis.l, vis.t));
+    let px = flat(&e.img, vr, part, (vis.l, vis.t), tilt(e));
     let n = part.w() as usize;
     for (y, row) in (part.t..part.b).zip(px.chunks_exact(n)) {
         let i = ((y - vis.t) * vis.w() + part.l - vis.l) as usize;
@@ -1069,9 +1879,18 @@ fn erase_to(e: &mut Ed, w: i32, h: i32, p: (f32, f32)) {
 
 fn commit_drag(e: &mut Ed) {
     let pts = std::mem::take(&mut e.drag);
+    let rubbed = std::mem::take(&mut e.rubbed);
+    let rad = width(e) / 2.0;
     if let Some(old) = e.before.take() {
-        if old.px != e.img.px {
-            let s = Step { img: Some((old, e.clean.clone())), crop: e.crop };
+        if old.px == e.img.px {
+        } else if e.up.is_some() {
+            // the same again on the upright one
+            edit(e, |img, clean, t| {
+                let segs: Vec<_> = rubbed.iter().map(|s| (t.off(s.0), t.off(s.1))).collect();
+                erase(img, clean, &segs, rad);
+            });
+        } else {
+            let s = Step { img: Some((old, e.clean.clone())), deg: e.deg, crop: e.crop, want: e.want };
             record(e, s);
         }
         return;
@@ -1081,46 +1900,34 @@ fn commit_drag(e: &mut Ed) {
     }
     let (a, b) = (pts[0], *pts.last().unwrap());
     let r = R { l: a.0.min(b.0).round() as i32, t: a.1.min(b.1).round() as i32, r: a.0.max(b.0).round() as i32, b: a.1.max(b.1).round() as i32 };
-    let col = COLORS[e.color];
-    let rad = width(e) / 2.0;
-    match e.tool {
+    let col = ink(e);
+    let segs: Vec<_> = match e.tool {
+        Tool::Erase => return, // (done while dragging)
+        Tool::Pixel | Tool::Rect if r.w() < 2 || r.h() < 2 => return,
         Tool::Pixel => {
             let block = width(e) as i32;
-            if r.w() >= 2 && r.h() >= 2 {
-                edit(e, |img| {
-                    let mut n = Img { px: img.px.clone(), w: img.w, h: img.h };
-                    pixelate(&mut n, r, block);
-                    Some(n)
-                });
-                pixelate(Rc::make_mut(&mut e.clean), r, block);
-            }
-        }
-        Tool::Erase => {} // (done while dragging)
-        Tool::Pen => {
-            let segs: Vec<_> = pts.windows(2).map(|w| (w[0], w[1])).collect();
-            edit(e, |img| {
-                let mut n = Img { px: img.px.clone(), w: img.w, h: img.h };
-                stroke(&mut n, &segs, rad, col);
-                Some(n)
+            edit(e, |img, clean, t| {
+                for i in [img, Rc::make_mut(clean)] {
+                    if (t.cos, t.sin) == (1.0, 0.0) {
+                        pixelate(i, r, block);
+                    } else {
+                        pixelate_turned(i, t, r, block);
+                    }
+                }
             });
+            return;
         }
-        Tool::Line => edit(e, |img| {
-            let mut n = Img { px: img.px.clone(), w: img.w, h: img.h };
-            stroke(&mut n, &[(a, b)], rad, col);
-            Some(n)
-        }),
+        Tool::Pen => pts.windows(2).map(|w| (w[0], w[1])).collect(),
+        Tool::Line => vec![(a, b)],
         Tool::Rect => {
-            if r.w() >= 2 && r.h() >= 2 {
-                let (l, t, rr, bb) = (r.l as f32, r.t as f32, r.r as f32, r.b as f32);
-                let segs = [((l, t), (rr, t)), ((rr, t), (rr, bb)), ((rr, bb), (l, bb)), ((l, bb), (l, t))];
-                edit(e, |img| {
-                    let mut n = Img { px: img.px.clone(), w: img.w, h: img.h };
-                    stroke(&mut n, &segs, rad, col);
-                    Some(n)
-                });
-            }
+            let (l, t, rr, bb) = (r.l as f32, r.t as f32, r.r as f32, r.b as f32);
+            vec![((l, t), (rr, t)), ((rr, t), (rr, bb)), ((rr, bb), (l, bb)), ((l, bb), (l, t))]
         }
-    }
+    };
+    edit(e, |img, _, t| {
+        let segs: Vec<_> = segs.iter().map(|s| (t.off(s.0), t.off(s.1))).collect();
+        stroke(img, &segs, rad, col);
+    });
 }
 
 /// Switch to a tool.
@@ -1136,6 +1943,7 @@ fn take(e: &mut Ed, t: Tool) {
 /// Put the edited picture in the gallery in place of the one that was opened, and on the
 /// clipboard, ready to paste.
 unsafe fn save(e: &mut Ed) -> bool {
+    end_spin(e);
     if e.id != 0 {
         let o = output(e);
         let bytes = o.bytes();
@@ -1154,8 +1962,21 @@ unsafe fn press(e: &mut Ed, b: Btn) {
     if e.before.is_some() {
         commit_drag(e); // a key while erasing: that ends there
     }
+    end_spin(e);
+    // the picker and the dropper are put away by anything that goes on with something else
+    if b == Btn::Esc && (e.dropper || e.picker.is_some()) {
+        (e.dropper, e.picker) = (false, None);
+        return;
+    }
+    let open = (e.dropper, e.picker.is_some());
+    if !matches!(b, Btn::Undo | Btn::Redo | Btn::Copy | Btn::Size) {
+        (e.dropper, e.picker) = (false, None);
+    }
     match b {
         Btn::Tool(t) => take(e, t),
+        Btn::Own if !open.1 => open_picker(e),
+        Btn::Own => {}
+        Btn::Dropper => e.dropper = !open.0,
         Btn::Color(i) => {
             e.color = i;
             take(e, e.shape);
@@ -1164,10 +1985,8 @@ unsafe fn press(e: &mut Ed, b: Btn) {
         Btn::Rotate => {
             // the crop box turns with the picture
             let (h, c) = (e.img.h, e.crop);
-            edit(e, |img| Some(rotate(img)));
-            e.clean = Rc::new(rotate(&e.clean));
+            spin_at_once(e, e.deg + 90.0);
             e.crop = R { l: h - c.b, t: c.l, r: h - c.t, b: c.r };
-            e.center = (h as f32 - e.center.1, e.center.0);
         }
         Btn::Undo => {
             if let Some(s) = e.undo.pop() {
@@ -1245,13 +2064,25 @@ unsafe fn render(e: &mut Ed, w: i32, h: i32) -> Back {
     let a = area(w, h, s);
     let vis = cut(vr, a);
     if e.dirty_disp || e.disp_for != (vr, vis) {
-        e.disp = flat(&e.img, vr, vis, (vis.l, vis.t)); // once, not every frame
+        e.disp = match &e.spin {
+            Some(s) => spinning(&s.small, turn(e), vr, vis, k),
+            None => flat(&e.img, vr, vis, (vis.l, vis.t), tilt(e)), // once, not every frame
+        };
         e.disp_for = (vr, vis);
         e.dirty_disp = false;
         e.gen += 1;
     }
     let mut back = Back::new(w, h);
     let cv = back.canvas();
+    // the image (transparent parts show a light checkerboard)
+    let picture = |px: &mut [u32]| {
+        let dw = vis.w().max(0) as usize;
+        for y in 0..vis.h().max(0) {
+            let i = ((vis.t + y) * w + vis.l) as usize;
+            let s = y as usize * dw;
+            px[i..i + dw].copy_from_slice(&e.disp[s..s + dw]);
+        }
+    };
     // everything that stays put while dragging is drawn once and kept; a frame is then a copy
     // of it plus the few lines that move (the old way redrew every icon and every shape per pixel
     // on each mouse move)
@@ -1262,7 +2093,8 @@ unsafe fn render(e: &mut Ed, w: i32, h: i32) -> Back {
         use std::hash::{Hash, Hasher};
         let mut hs = std::collections::hash_map::DefaultHasher::new();
         let done = e.done.filter(|(_, t)| now - t < 900.0).map(|(b, _)| b);
-        (w, h, e.gen, e.hot, e.tool, e.color, e.size.to_bits(), e.slider_drag, done, (close_armed, e.restore.is_some()), e.undo.is_empty(), e.redo.is_empty()).hash(&mut hs);
+        // (while the dial turns it, the picture is not in there: only that is drawn again)
+        (w, h, if e.spin.is_some() { None } else { Some(e.gen) }, e.hot, e.tool, (e.color, e.own, e.dropper), e.size.to_bits(), e.slider_drag, done, (close_armed, e.restore.is_some()), e.undo.is_empty(), e.redo.is_empty()).hash(&mut hs);
         hs.finish()
     };
     if key != e.base_key || e.base.len() != (w * h) as usize {
@@ -1271,15 +2103,8 @@ unsafe fn render(e: &mut Ed, w: i32, h: i32) -> Back {
     cv.fill(R { l: 0, t: 0, r: w, b: h }, EDGE);
     cv.rrect(R { l: bw, t: bw, r: w - bw, b: h - bw }, popfx::RADIUS as f32 * sf - bw as f32, BG, 1.0);
     cv.rrect(a, 6.0 * sf, WELL, 1.0);
-    // the image (transparent parts show a light checkerboard)
-    {
-        let px = back.px_mut();
-        let dw = vis.w().max(0) as usize;
-        for y in 0..vis.h().max(0) {
-            let i = ((vis.t + y) * w + vis.l) as usize;
-            let s = y as usize * dw;
-            px[i..i + dw].copy_from_slice(&e.disp[s..s + dw]);
-        }
+    if e.spin.is_none() {
+        picture(back.px_mut());
     }
     // toolbar
     for (r, b) in &tb {
@@ -1304,6 +2129,25 @@ unsafe fn render(e: &mut Ed, w: i32, h: i32) -> Back {
                     cv.rrect(half(sz), 4.0 * sf, c(120, 120, 120), 1.0);
                 }
                 cv.rrect(half(if on { sz } else { sz - sf }), 3.0 * sf, COLORS[*i], 1.0);
+            }
+            Btn::Own => {
+                let half = |v: f32| R { l: (cx - v).round() as i32, t: (cy - v).round() as i32, r: (cx + v).round() as i32, b: (cy + v).round() as i32 };
+                let on = e.color == OWN && e.tool.paints();
+                if on {
+                    cv.rrect(half(11.0 * sf), 5.0 * sf, c(255, 255, 255), 1.0);
+                    cv.rrect(half(9.0 * sf), 4.0 * sf, BG, 1.0);
+                }
+                rainbow(&cv, half(if on { 8.0 * sf } else if hot { 10.5 * sf } else { 9.5 * sf }), 4.0 * sf);
+                if let Some(col) = e.own {
+                    cv.rrect(half(6.5 * sf), 2.5 * sf, BG, 1.0);
+                    cv.rrect(half(5.5 * sf), 2.0 * sf, col, 1.0);
+                }
+            }
+            Btn::Dropper => {
+                if e.dropper || hot {
+                    cv.rrect(*r, 5.0 * sf, c(255, 255, 255), if e.dropper { 0.24 } else { 0.12 });
+                }
+                cv.path_icon(DROPPER, cx, cy, 16.0 * sf, TEXT, 1.0);
             }
             Btn::Tool(Tool::Pixel) => {
                 if sel {
@@ -1343,7 +2187,7 @@ unsafe fn render(e: &mut Ed, w: i32, h: i32) -> Back {
                 } else {
                     let d = width(e) / 2.0;
                     cv.disc(sx, cy, d + sf, c(120, 120, 120), 1.0);
-                    cv.disc(sx, cy, d, COLORS[e.color], 1.0);
+                    cv.disc(sx, cy, d, ink(e), 1.0);
                 }
                 let l = r.r + (SAMPLE * sf) as i32;
                 text(back.dc, e.font_small, &format!("{} px", width(e)), R { l, t: r.t, r: l + (SIZE_TEXT * sf) as i32, b: r.b }, TEXT, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1394,10 +2238,13 @@ unsafe fn render(e: &mut Ed, w: i32, h: i32) -> Back {
     } else {
         back.px_mut().copy_from_slice(&e.base);
     }
+    if e.spin.is_some() {
+        picture(back.px_mut());
+    }
     // what is being dragged
     if e.drag.len() >= 2 {
         let to = |p: (f32, f32)| (vr.l as f32 + p.0 * k, vr.t as f32 + p.1 * k);
-        let col = COLORS[e.color];
+        let col = ink(e);
         let lw = width(e) * k;
         let (a0, b0) = (to(e.drag[0]), to(*e.drag.last().unwrap()));
         let (l, t, r, b) = (a0.0.min(b0.0), a0.1.min(b0.1), a0.0.max(b0.0), a0.1.max(b0.1));
@@ -1439,7 +2286,10 @@ unsafe fn render(e: &mut Ed, w: i32, h: i32) -> Back {
         let (li, ti, ri, bi) = (l.round() as i32, t.round() as i32, r.round() as i32, b.round() as i32);
         let px = back.px_mut();
         for rr in [R { l: vr.l, t: vr.t, r: vr.r, b: ti }, R { l: vr.l, t: bi, r: vr.r, b: vr.b }, R { l: vr.l, t: ti, r: li, b: bi }, R { l: ri, t: ti, r: vr.r, b: bi }] {
-            shade(px, w, h, cut(rr, a), 0, 102); // 40% of the colour left
+            match e.deg != 0.0 {
+                false => shade(px, w, h, cut(rr, a), 0, 102), // 40% of the colour left
+                true => dim(px, w, cut(rr, a), &turn(e), vr, k),
+            }
         }
         let white = c(255, 255, 255);
         if e.crop_drag.is_some() {
@@ -1480,8 +2330,12 @@ unsafe fn render(e: &mut Ed, w: i32, h: i32) -> Back {
             shade(px, w, h, cut(rr, a), white, 256);
         }
     }
+    let dial = dial(e, w, h);
+    if let Some(d) = &dial {
+        draw_dial(e, d, &back);
+    }
     // the eraser: a ring as big as what it takes away, dark and light so it shows on anything
-    if let Some((x, y)) = e.mouse.filter(|m| e.tool == Tool::Erase && e.crop_drag.is_none() && e.pan.is_none() && within(&a, m.0, m.1)) {
+    if let Some((x, y)) = e.mouse.filter(|m| e.tool == Tool::Erase && !e.dropper && !on_picker(e, w, h, m.0, m.1) && e.crop_drag.is_none() && e.pan.is_none() && e.spin.is_none() && within(&a, m.0, m.1) && (!e.drag.is_empty() || !on_dial(e, dial.as_ref(), m.0, m.1))) {
         let r = (width(e) / 2.0 * k).max(2.0 * sf);
         let n = (r as i32).clamp(24, 160);
         let at = |i: i32| {
@@ -1509,7 +2363,18 @@ unsafe fn render(e: &mut Ed, w: i32, h: i32) -> Back {
     let first_right = tb.iter().filter(|(_, b)| *b == Btn::Save).map(|(r, _)| r.l).next().unwrap_or(w);
     let tr = tb.first().map(|(r, _)| *r).unwrap_or_default();
     text(back.dc, e.font_small, &msg, R { l: last_tool + ((SAMPLE + SIZE_TEXT) as f64 * s) as i32, t: tr.t, r: first_right - (8.0 * s) as i32, b: tr.b }, if close_armed || done == Some(Btn::Save) { RED } else { DIM }, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    if let Some(p) = &e.picker {
+        draw_picker(e, p, w, h, &back);
+    }
+    if let Some(m) = e.mouse.filter(|_| e.dropper && e.pan.is_none()) {
+        draw_loupe(e, w, h, m, &back);
+    }
     back
+}
+
+/// (x, y) turns the dial, or puts it back at 0.
+fn on_dial(e: &Ed, d: Option<&Dial>, x: i32, y: i32) -> bool {
+    d.is_some_and(|d| d.hit(x, y, e.scale) || (e.deg != 0.0 && within(&d.label(e.scale), x, y)))
 }
 
 /// Width of the stroke sample beside the size slider (dip).
@@ -1624,6 +2489,12 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if e.slider_drag {
                         e.size = slider_value(e, w, h, x);
                     }
+                    drag_picker(e, w, h, x, y, false);
+                    if e.spin.is_some() {
+                        if let Some(d) = dial(e, w, h) {
+                            spin_to(e, d.angle(x, y), GetKeyState(VK_SHIFT.0 as i32) < 0);
+                        }
+                    }
                     if let Some((from, c0)) = e.pan {
                         let (_, k) = view(e, w, h);
                         e.center = (c0.0 - (x - from.0) as f32 / k, c0.1 - (y - from.1) as f32 / k);
@@ -1679,8 +2550,15 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let (vr, k) = view(e, w, h);
                     // drags may start anywhere on the canvas area, also beside the image
                     let a = area(w, h, e.scale);
+                    let on_picker = on_picker(e, w, h, x, y);
+                    if !on_picker && within(&a, x, y) {
+                        e.picker = None; // on with the picture (its button closes it by itself)
+                    }
                     let slider = toolbar(w, h, e.scale).into_iter().find(|(_, b)| *b == Btn::Size).map(|(r, _)| r);
-                    if let Some(sr) = slider.filter(|r| x >= r.l && x < r.r && y >= r.t && y < r.b) {
+                    if on_picker {
+                        drag_picker(e, w, h, x, y, true);
+                        SetCapture(hwnd);
+                    } else if let Some(sr) = slider.filter(|r| x >= r.l && x < r.r && y >= r.t && y < r.b) {
                         let _ = sr;
                         e.slider_drag = true;
                         e.size = slider_value(e, w, h, x);
@@ -1689,10 +2567,19 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         settle(e, w, h);
                         e.pan = Some(((x, y), e.center));
                         SetCapture(hwnd);
+                    } else if e.dropper && within(&a, x, y) {
+                        drop_at(e, w, h, x, y);
                     } else if within(&a, x, y) {
                         let p = ((x - vr.l) as f32 / k, (y - vr.t) as f32 / k);
-                        // the crop's handles size it; anywhere else draws
-                        if let Some(grab) = crop_hit(e, vr, k, x, y) {
+                        // the crop's handles size it, the dial turns it; anywhere else draws
+                        let d = dial(e, w, h);
+                        if let Some(d) = d.filter(|d| on_dial(e, Some(d), x, y)) {
+                            if d.hit(x, y, e.scale) {
+                                start_spin(e, w, h, d.angle(x, y));
+                            } else {
+                                spin_at_once(e, 0.0); // a click on the angle
+                            }
+                        } else if let Some(grab) = crop_hit(e, vr, k, x, y) {
                             let p = (p.0.clamp(0.0, e.img.w as f32), p.1.clamp(0.0, e.img.h as f32));
                             e.crop_drag = Some(CropDrag { grab, from: p, start: e.crop, fresh: false });
                         } else if e.tool == Tool::Erase {
@@ -1714,11 +2601,13 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (w, h) = size();
             ED.with(|e| {
                 if let Some(e) = e.borrow_mut().as_mut() {
-                    let busy = !e.drag.is_empty() || e.crop_drag.is_some() || e.slider_drag || e.pan.is_some();
+                    let busy = on_picker(e, w, h, p.x, p.y) || !e.drag.is_empty() || e.crop_drag.is_some() || e.slider_drag || e.pan.is_some() || e.spin.is_some();
                     // (past the edge of the canvas too: that is where its corners are pointed at)
                     let on_button = toolbar(w, h, e.scale).iter().any(|(r, _)| within(r, p.x, p.y));
                     if !busy && within(&size_area(w, h, e.scale), p.x, p.y) {
                         scroll_size(e, d);
+                    } else if !busy && on_dial(e, dial(e, w, h).as_ref(), p.x, p.y) {
+                        scroll_dial(e, d);
                     } else if !busy && !on_button && within(&R { l: 0, t: 0, r: w, b: h }, p.x, p.y) {
                         let to = e.zoom * 1.2f32.powf(d);
                         zoom_at(e, w, h, p.x, p.y, to);
@@ -1733,7 +2622,7 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let (w, h) = size();
             ED.with(|e| {
                 if let Some(e) = e.borrow_mut().as_mut() {
-                    if e.drag.is_empty() && e.crop_drag.is_none() && !e.slider_drag && within(&area(w, h, e.scale), x, y) {
+                    if !on_picker(e, w, h, x, y) && e.drag.is_empty() && e.crop_drag.is_none() && !e.slider_drag && e.spin.is_none() && within(&area(w, h, e.scale), x, y) {
                         settle(e, w, h);
                         e.pan = Some(((x, y), e.center));
                         SetCapture(hwnd);
@@ -1764,6 +2653,9 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(e) = e.borrow_mut().as_mut() {
                     if e.slider_drag {
                         e.slider_drag = false;
+                    } else if e.picker.as_mut().is_some_and(|p| p.grip.take().is_some()) {
+                    } else if e.spin.is_some() {
+                        end_spin(e);
                     } else if e.pan.take().is_some() {
                         settle(e, w, h);
                     } else if e.crop_drag.is_some() {
@@ -1799,12 +2691,21 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if !e.drag.is_empty() {
                         return Some(IDC_CROSS);
                     }
+                    if on_picker(e, w, h, p.x, p.y) {
+                        return None;
+                    }
                     let in_canvas = within(&area(w, h, e.scale), p.x, p.y);
                     if e.pan.is_some() || (in_canvas && GetKeyState(VK_SPACE.0 as i32) < 0) {
                         return Some(IDC_SIZEALL);
                     }
                     if !in_canvas {
                         return None; // zoomed in, the picture goes on behind the toolbar
+                    }
+                    if e.dropper {
+                        return Some(IDC_CROSS);
+                    }
+                    if e.spin.is_some() || on_dial(e, dial(e, w, h).as_ref(), p.x, p.y) {
+                        return Some(IDC_HAND);
                     }
                     let (vr, k) = view(e, w, h);
                     Some(crop_hit(e, vr, k, p.x, p.y).map(grab_cursor).unwrap_or(IDC_CROSS))
@@ -1828,6 +2729,10 @@ unsafe extern "system" fn ed_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         unzoom(e);
                     }
                 });
+                kick(hwnd);
+                return LRESULT(0);
+            }
+            if !ctrl && ED.with(|e| e.borrow_mut().as_mut().is_some_and(|e| picker_key(e, key))) {
                 kick(hwnd);
                 return LRESULT(0);
             }
@@ -2063,6 +2968,115 @@ mod tests {
     }
 
     #[test]
+    fn a_colour_becomes_hue_and_brightness_and_back_exactly() {
+        let every = (0..=255u32).step_by(15);
+        for r in every.clone() {
+            for g in every.clone() {
+                for b in every.clone() {
+                    assert_eq!(of_hsv(hsv_of(c(r, g, b))), c(r, g, b));
+                }
+            }
+        }
+        for col in COLORS {
+            assert_eq!(of_hsv(hsv_of(col)), col);
+        }
+    }
+
+    #[test]
+    fn a_colour_of_your_own_is_drawn_in_and_remembered() {
+        let (w, h) = (TOOLBAR_W as i32, 600);
+        let mut e = ed(200, 100);
+        unsafe {
+            press(&mut e, Btn::Tool(Tool::Erase));
+            press(&mut e, Btn::Own);
+        }
+        // it starts at the colour that was in use, and draws
+        assert!(e.color == OWN && ink(&e) == COLORS[1] && e.tool == Tool::Pen);
+        let [_, square, hue, _] = picker_parts(w, h, 1.0);
+        // brightest and fullest, then all the way past the end of the hues, then to a third
+        drag_picker(&mut e, w, h, square.r - 1, square.t, true);
+        drag_picker(&mut e, w, h, square.r + 50, square.t - 50, false);
+        e.picker.as_mut().unwrap().grip = None;
+        drag_picker(&mut e, w, h, hue.l + 40, hue.t - 40, false);
+        assert_eq!(e.picker.as_ref().unwrap().grip, None);
+        drag_picker(&mut e, w, h, hue.l + (hue.w() - 1) / 3, hue.t + 2, true);
+        let green = ink(&e);
+        assert!((green >> 8) & 255 == 255 && (green >> 16) & 255 < 8 && green & 255 < 8, "{green:06x}");
+        // black keeps the hue
+        drag_picker(&mut e, w, h, square.r - 1, square.b - 1, true);
+        assert_eq!(ink(&e), 0);
+        drag_picker(&mut e, w, h, square.r - 1, square.t, true);
+        assert_eq!(ink(&e), green);
+        // a code, on the letters and the number pad; other keys are not for it
+        assert!(!picker_key(&mut e, b'Z' as u16));
+        for k in [b'1' as u16, 0x62, b'A' as u16, b'F' as u16, VK_BACK.0, b'B' as u16, b'0' as u16, b'9' as u16] {
+            assert!(picker_key(&mut e, k));
+        }
+        assert_eq!(ink(&e), c(0x12, 0xAB, 0x09));
+        e.drag = vec![(20.0, 50.0), (180.0, 50.0)];
+        commit_drag(&mut e);
+        assert_eq!(e.img.px[50 * 200 + 100], 0xFF12_AB09);
+        // Esc closes only the picker
+        unsafe { press(&mut e, Btn::Esc) };
+        assert!(e.picker.is_none() && e.close_armed.is_none());
+        assert!(!picker_key(&mut e, b'A' as u16));
+        let b = brush(&e);
+        assert_eq!(b, "pen 16 3 13 22 12AB09");
+        let mut n = ed(10, 10);
+        pick_up(&mut n, &b);
+        assert!(ink(&n) == c(0x12, 0xAB, 0x09) && brush(&n) == b);
+        // another colour in between: it is still there
+        unsafe { press(&mut n, Btn::Color(2)) };
+        assert_eq!(brush(&n), "pen 2 3 13 22 12AB09");
+        unsafe { press(&mut n, Btn::Own) };
+        assert_eq!(ink(&n), c(0x12, 0xAB, 0x09));
+        // the number of it without the colour itself
+        let mut n = ed(10, 10);
+        pick_up(&mut n, "pen 16 3 13 22");
+        assert_eq!(brush(&n), "pen 1 3 13 22");
+    }
+
+    #[test]
+    fn the_dropper_takes_the_colour_under_the_mouse_at_any_zoom() {
+        let (w, h) = (TOOLBAR_W as i32, 600);
+        let mut e = ed(300, 200);
+        e.img.px[0] = 0; // see-through
+        for zoom in [1.0, 5.0] {
+            zoom_at(&mut e, w, h, w / 2, 250, zoom);
+            let (vr, k) = view(&e, w, h);
+            for p in [(140, 90), (150, 100), (163, 104)] {
+                unsafe { press(&mut e, Btn::Dropper) };
+                assert!(e.dropper);
+                let at = (vr.l + ((p.0 as f32 + 0.5) * k) as i32, vr.t + ((p.1 as f32 + 0.5) * k) as i32);
+                drop_at(&mut e, w, h, at.0, at.1);
+                assert!(!e.dropper && e.color == OWN);
+                assert_eq!(Some(ink(&e)), color_at(&e.img, p));
+            }
+        }
+        // beside the picture, or where it is see-through, there is nothing to take
+        unzoom(&mut e);
+        let (vr, _) = view(&e, w, h);
+        let was = ink(&e);
+        unsafe { press(&mut e, Btn::Dropper) };
+        drop_at(&mut e, w, h, vr.l - 5, vr.t + 20);
+        drop_at(&mut e, w, h, vr.l, vr.t);
+        assert!(e.dropper && ink(&e) == was);
+        unsafe { press(&mut e, Btn::Esc) };
+        assert!(!e.dropper);
+    }
+
+    #[test]
+    fn the_picker_fits_in_the_smallest_window() {
+        for s in [1.0, 1.25, 1.5, 2.0] {
+            let (w, h) = ((TOOLBAR_W * s) as i32, (440.0 * s) as i32);
+            let a = area(w, h, s);
+            let [all, square, hue, row] = picker_parts(w, h, s);
+            assert!(all.l >= a.l && all.r <= a.r && all.t >= a.t && all.b <= a.b);
+            assert!(square.b < hue.t && hue.b < row.t && row.b < all.b && row.h() >= (20.0 * s) as i32);
+        }
+    }
+
+    #[test]
     fn the_toolbar_fits_and_nothing_in_it_overlaps() {
         for s in [1.0, 1.25, 1.5, 2.0] {
             let (w, h) = ((TOOLBAR_W * s) as i32, (440.0 * s) as i32);
@@ -2266,6 +3280,173 @@ mod tests {
         }
     }
 
+    #[test]
+    fn turning_it_back_gives_the_same_picture_and_crop() {
+        let mut e = ed(200, 120);
+        let (img, all) = (e.img.px.clone(), e.crop);
+        for deg in [3.0, 47.5, -120.0, 90.0, 180.0, 12.3] {
+            spin_at_once(&mut e, deg);
+            assert_eq!(e.deg, deg);
+            assert!(e.up.is_some() && (e.img.w, e.img.h) == dims(&e));
+            // no empty corners in what is kept, and as much of it as there can be
+            let o = output(&e);
+            assert!(o.px.iter().all(|p| p >> 24 == 255), "{deg}");
+            assert!(o.w >= 60 && o.h >= 60, "{deg}: {}x{}", o.w, o.h);
+        }
+        assert_eq!(e.undo.len(), 6);
+        spin_at_once(&mut e, 0.0);
+        assert!(e.img.px == img && e.crop == all && e.up.is_none());
+        // every step back and forth again
+        while !e.undo.is_empty() {
+            unsafe { press(&mut e, Btn::Undo) };
+        }
+        assert!(e.img.px == img && e.crop == all && e.deg == 0.0 && e.up.is_none());
+        for _ in 0..2 {
+            unsafe { press(&mut e, Btn::Redo) };
+        }
+        assert_eq!(e.deg, 47.5);
+        assert!(e.img.px == turned(&gradient(200, 120), 47.5).px);
+        // a crop chosen by hand goes round with it, and is itself again after
+        let mut e = ed(200, 120);
+        e.crop_drag = Some(CropDrag { grab: MOVE, from: (0.0, 0.0), start: e.crop, fresh: false });
+        let mine = R { l: 20, t: 30, r: 80, b: 70 };
+        e.crop = mine;
+        end_crop(&mut e);
+        spin_at_once(&mut e, 90.0);
+        assert!(e.crop == R { l: 50, t: 20, r: 90, b: 80 });
+        assert!(output(&e).px == rotate(&crop(&gradient(200, 120), mine).unwrap()).px);
+        spin_at_once(&mut e, 33.0);
+        spin_at_once(&mut e, 0.0);
+        assert!(e.crop == mine);
+    }
+
+    #[test]
+    fn a_quarter_turn_is_exact_and_any_other_goes_the_same_way() {
+        let img = gradient(90, 50);
+        assert!(turned(&img, 90.0).px == rotate(&img).px);
+        assert!(turned(&img, -90.0).px == rotate(&rotate(&rotate(&img))).px);
+        for deg in [0.0, 10.0, 90.0, 133.0, 180.0, -77.7] {
+            let t = Turn::new(90, 50, deg);
+            for p in [(0.0, 0.0), (90.0, 0.0), (17.0, 41.0), (45.0, 25.0)] {
+                let q = t.on(p);
+                assert!(q.0 > -0.6 && q.1 > -0.6 && q.0 < t.bw as f32 + 0.6 && q.1 < t.bh as f32 + 0.6);
+                let b = t.off(q);
+                assert!((b.0 - p.0).abs() < 0.01 && (b.1 - p.1).abs() < 0.01);
+            }
+        }
+        // just off a quarter turn, it is nearly that
+        let (a, b) = (turned(&img, 89.9), rotate(&img));
+        let mid = |i: &Img| i.px[(i.h / 2 * i.w + i.w / 2) as usize];
+        assert!((0..3).all(|k| ((mid(&a) >> (8 * k) & 255) as i32 - (mid(&b) >> (8 * k) & 255) as i32).abs() < 8));
+    }
+
+    #[test]
+    fn what_is_drawn_on_a_turned_picture_stays_on_it_and_can_be_erased() {
+        let (w, h) = (1100, 700);
+        let mut e = ed(200, 100);
+        let clean = e.img.px.clone();
+        spin_at_once(&mut e, 30.0);
+        let (mid, t) = ((e.img.w as f32 / 2.0, e.img.h as f32 / 2.0), turn(&e));
+        take(&mut e, Tool::Line);
+        e.color = 0;
+        e.drag = vec![mid, (mid.0 + 40.0, mid.1)];
+        commit_drag(&mut e);
+        // level on the screen, so at an angle in the picture
+        let end = t.off((mid.0 + 40.0, mid.1));
+        spin_at_once(&mut e, 0.0);
+        let at = |e: &Ed, p: (f32, f32)| e.img.px[(p.1 as i32 * 200 + p.0 as i32) as usize];
+        assert!(at(&e, end) == 0xFFFF_FFFF && at(&e, (100.0, 50.0)) == 0xFFFF_FFFF && end.1 < 40.0);
+        // erased while it is turned another way
+        spin_at_once(&mut e, -75.0);
+        assert!(output_under(&e, &output(&e)).is_some());
+        take(&mut e, Tool::Erase);
+        e.size = 1.0;
+        let t = turn(&e);
+        for p in [(100.0, 50.0), end] {
+            erase_to(&mut e, w, h, t.on(p));
+        }
+        commit_drag(&mut e);
+        assert!(output_under(&e, &output(&e)).is_none());
+        spin_at_once(&mut e, 0.0);
+        assert!(e.img.px == clean);
+        for _ in 0..3 {
+            unsafe { press(&mut e, Btn::Undo) };
+        }
+        assert!(e.deg == 0.0 && e.img.px != clean); // the line is there again
+        // pixelated while turned: nothing of it is left under it either
+        spin_at_once(&mut e, 45.0);
+        take(&mut e, Tool::Pixel);
+        e.size = 1.0;
+        e.drag = vec![(0.0, 0.0), (e.img.w as f32, e.img.h as f32)];
+        commit_drag(&mut e);
+        spin_at_once(&mut e, 0.0);
+        for i in [&e.img, &e.clean] {
+            let few: std::collections::HashSet<u32> = i.px.iter().copied().collect();
+            assert!(few.len() < 60, "{}", few.len());
+        }
+    }
+
+    #[test]
+    fn the_dial_turns_the_picture_with_the_mouse() {
+        assert_eq!([snapped(0.9, false), snapped(-89.2, false), snapped(12.34, false), snapped(37.0, true), snapped(190.0, false)], [0.0, -90.0, 12.3, 30.0, -170.0]);
+        assert_eq!([0.0, -0.01, 12.3, -90.0].map(angle_text), ["0°", "0°", "12.3°", "-90°"]);
+        for (iw, ih, w, h) in [(314, 266, 980, 440), (1920, 1080, 1600, 800), (400, 1000, 980, 800), (60, 40, 980, 440), (3000, 600, 1690, 640)] {
+            let mut e = ed(iw, ih);
+            let d = dial(&e, w, h).unwrap();
+            let a = area(w, h, 1.0);
+            let l = d.label(1.0);
+            assert!(l.r <= a.r && l.l as f32 >= d.c.0 + d.r, "{iw}x{ih}");
+            // on both sides there is something to hold, clear of the crop's handles
+            for (side, start) in [(1.0, 0.0), (-1.0, 180.0f32)] {
+                let at = |deg: f32| {
+                    let (sin, cos) = (start + deg).to_radians().sin_cos();
+                    ((d.c.0 + cos * (d.r + 9.0)).round() as i32, (d.c.1 + sin * (d.r + 9.0)).round() as i32)
+                };
+                let p = at(0.0);
+                let (vr, k) = view(&e, w, h);
+                assert!(d.hit(p.0, p.1, 1.0) && crop_hit(&e, vr, k, p.0, p.1).is_none(), "{iw}x{ih} {side}");
+                start_spin(&mut e, w, h, d.angle(p.0, p.1));
+                for deg in 1..=20 {
+                    let p = at(deg as f32);
+                    spin_to(&mut e, d.angle(p.0, p.1), false);
+                    assert!(dial(&e, w, h).unwrap().r == d.r);
+                }
+                assert!((e.deg - 20.0).abs() < 0.3, "{}", e.deg);
+                // what is shown on the way is what it becomes
+                let mut going = unsafe { render(&mut e, w, h) };
+                end_spin(&mut e);
+                let mut done = unsafe { render(&mut e, w, h) };
+                let off: u64 = going.px().iter().zip(done.px()).map(|(p, q)| ((p >> 8 & 255) as i64 - (q >> 8 & 255) as i64).unsigned_abs()).sum();
+                assert!((off as f64) < 0.6 * (w * h) as f64, "{iw}x{ih}: {}", off as f64 / (w * h) as f64);
+                unsafe {
+                    going.free();
+                    done.free();
+                    assert_eq!(e.undo.len(), 1);
+                    press(&mut e, Btn::Undo);
+                }
+                assert!(e.deg == 0.0 && e.up.is_none());
+            }
+            // taken hold of and put back: nothing happened
+            let p = (d.c.0 as i32 + d.r as i32 + 9, d.c.1 as i32);
+            start_spin(&mut e, w, h, d.angle(p.0, p.1));
+            spin_to(&mut e, 30.0, false);
+            spin_to(&mut e, 0.0, false);
+            end_spin(&mut e);
+            assert!(e.undo.is_empty() && e.up.is_none() && e.crop == full(&e.img));
+            // zoomed in, the picture is there
+            zoom_at(&mut e, w, h, d.c.0 as i32, d.c.1 as i32, 1000.0);
+            assert!(dial(&e, w, h).is_none());
+        }
+        // the wheel: a degree a notch, all of it one step
+        let mut e = ed(100, 80);
+        for _ in 0..5 {
+            scroll_dial(&mut e, 1.0);
+        }
+        assert_eq!((e.deg, e.undo.len()), (5.0, 1));
+        unsafe { press(&mut e, Btn::Undo) };
+        assert_eq!(e.deg, 0.0);
+    }
+
     /// Not a check but a look: `cargo test -- --ignored pictures` draws the editor to %AWM_PICS%.
     #[test]
     #[ignore]
@@ -2302,6 +3483,67 @@ mod tests {
             zoom_at(&mut e, w, h, 380, 260, 4.0);
             press(&mut e, Btn::Color(15));
             shot(&mut e, "editor-zoomed");
+            unzoom(&mut e);
+            press(&mut e, Btn::Own);
+            let [_, sq, hue, _] = picker_parts(w, h, 1.0);
+            drag_picker(&mut e, w, h, hue.l + 120, hue.t + 2, true);
+            drag_picker(&mut e, w, h, sq.l + 150, sq.t + 40, true);
+            shot(&mut e, "editor-picker");
+            press(&mut e, Btn::Dropper);
+            e.mouse = Some((w / 2, 200));
+            shot(&mut e, "editor-dropper");
+            for (n, iw, ih, w, h) in [("small", 314, 266, TOOLBAR_W as i32, 440), ("wide", 1920, 1080, 1600, 800), ("tall", 700, 1000, TOOLBAR_W as i32, 800)] {
+                let mut e = ed(iw, ih);
+                for deg in [0.0, 12.5] {
+                    spin_at_once(&mut e, deg);
+                    let mut b = render(&mut e, w, h);
+                    save_picture(&dir, &format!("dial-{n}-{deg}"), &b);
+                    b.free();
+                }
+            }
+            // how long a frame takes while the dial turns a big picture, and letting it go
+            let mut e = ed(3840, 2160);
+            let t = std::time::Instant::now();
+            start_spin(&mut e, 1600, 800, 0.0);
+            let start = t.elapsed();
+            let t = std::time::Instant::now();
+            for i in 1..=20 {
+                spin_to(&mut e, i as f32 * 2.0, false);
+                render(&mut e, 1600, 800).free();
+            }
+            let frame = t.elapsed() / 20;
+            let t = std::time::Instant::now();
+            end_spin(&mut e);
+            println!("3840x2160: start {start:?}, a frame {frame:?}, the end {:?}", t.elapsed());
         }
+    }
+}
+
+/// Not a check but a measurement: `cargo test -- --ignored how_long`.
+#[test]
+#[ignore]
+fn how_long_the_editor_takes_to_open() {
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
+        let (w, h) = (1920u32, 1080u32);
+        let px: Vec<u8> = (0..w * h).flat_map(|i| [(i % 251) as u8, (i / w % 253) as u8, (i / 977 % 255) as u8, 255]).collect();
+        let path = std::env::temp_dir().join("awm-how-long.png");
+        let mut t = crate::util::now_ms();
+        let mut lap = |what: &str| {
+            let n = crate::util::now_ms();
+            println!("{what}: {:.0} ms", n - t);
+            t = n;
+        };
+        ezimage::save_png(&path, &px, w, h).unwrap();
+        lap("save");
+        let (b, iw, ih) = ezimage::load_file(&path.to_string_lossy()).unwrap();
+        lap("load");
+        let mut e = new_ed(HWND::default(), 0, 1.0, Img::new(&b, iw, ih), None);
+        lap("editor");
+        render(&mut e, 1600, 900).free();
+        lap("first picture");
+        render(&mut e, 1600, 900).free();
+        lap("next picture");
+        let _ = std::fs::remove_file(path);
     }
 }

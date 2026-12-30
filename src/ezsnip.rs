@@ -1,4 +1,4 @@
-//! EZ Image's snip: the screen is frozen at the click, then you drag out (or click a window
+//! EZ Image's snip: the screen is frozen as the button goes down (`hold`), then you drag out (or click a window
 //! for) the part to keep.
 //!
 //! Built from stacked windows so that nothing big is ever repainted while you move:
@@ -8,7 +8,7 @@
 //!   label  - "W × H" above the selection
 //!   mag    - a small magnifier at the cursor
 //! Moving the selection only changes regions and positions, which Windows composites itself.
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -68,8 +68,86 @@ struct Snip {
     dirty: bool,
 }
 
+/// The screens as they were at one moment, and the windows on them.
+struct Shot {
+    vx: i32,
+    vy: i32,
+    vw: i32,
+    vh: i32,
+    dc: HDC,
+    bmp: HBITMAP,
+    px: *mut u8,
+    wins: Vec<RECT>,
+}
+
+impl Shot {
+    unsafe fn take() -> Option<Shot> {
+        let (vx, vy, vw, vh) = screens();
+        leave_out_card();
+        let sdc = GetDC(None);
+        let (dc, bmp, px) = dib(sdc, vw, vh);
+        if !px.is_null() {
+            let t = now_ms();
+            let to = std::slice::from_raw_parts_mut(px, (vw * vh * 4) as usize);
+            match crate::screen::copy(to, vx, vy, vw, vh) {
+                Ok(()) => crate::util::log(&format!("ezsnip: screens copied in {:.0} ms", now_ms() - t)),
+                Err(e) => {
+                    crate::util::log(&format!("ezsnip: screens copied by GDI ({e})"));
+                    let _ = BitBlt(dc, 0, 0, vw, vh, Some(sdc), vx, vy, SRCCOPY | CAPTUREBLT);
+                }
+            }
+        }
+        ReleaseDC(None, sdc);
+        let s = Shot { vx, vy, vw, vh, dc, bmp, px, wins: Vec::new() };
+        if px.is_null() {
+            crate::util::log("ezsnip: could not copy the screen"); // no memory for it
+            s.free();
+            return None;
+        }
+        Some(Shot { wins: window_rects(vx, vy), ..s })
+    }
+
+    unsafe fn free(self) {
+        let _ = DeleteDC(self.dc);
+        let _ = DeleteObject(self.bmp.into());
+    }
+}
+
+/// Where all the screens together are: x, y, width, height.
+unsafe fn screens() -> (i32, i32, i32, i32) {
+    (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN), GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN))
+}
+
+/// AWM's own tooltips (the "Snip" one is still there, or flying back) stay out of the picture.
+pub unsafe fn leave_out_card() {
+    if let Ok(h) = FindWindowW(w!("AWMCard"), None) {
+        let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+    }
+}
+
 thread_local! {
     static SNIP: RefCell<Option<Snip>> = const { RefCell::new(None) };
+    static HELD: RefCell<Option<Shot>> = const { RefCell::new(None) };
+    /// The snip to open in the editor when the screen is back to normal.
+    static AFTER: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// A snip button went down: what is on the screens now is what will be snipped, if the button is
+/// let go on it too.
+pub unsafe fn hold() {
+    forget();
+    // (with a delay it is what is there when that is over)
+    if crate::ezdelay::secs() == 0 && !crate::ezdelay::counting() && SNIP.with(|s| s.borrow().is_none()) {
+        let shot = Shot::take();
+        HELD.with(|h| *h.borrow_mut() = shot);
+    }
+}
+
+/// It came to nothing (dragged off the button).
+pub unsafe fn forget() {
+    if let Some(s) = HELD.with(|h| h.borrow_mut().take()) {
+        s.free();
+    }
 }
 
 pub unsafe fn register(hinst: HINSTANCE) {
@@ -112,32 +190,33 @@ unsafe fn layered(cls: PCWSTR, x: i32, y: i32, w: i32, h: i32, input: bool) -> H
     h
 }
 
-/// Freeze the screen and let the user pick what to keep.
+/// Freeze the screen (as it was when the button went down, see `hold`) and let the user pick what
+/// to keep.
 pub unsafe fn snip() {
     if SNIP.with(|s| s.borrow().is_some()) {
         return;
     }
-    let (vx, vy) = (GetSystemMetrics(SM_XVIRTUALSCREEN), GetSystemMetrics(SM_YVIRTUALSCREEN));
-    let (vw, vh) = (GetSystemMetrics(SM_CXVIRTUALSCREEN), GetSystemMetrics(SM_CYVIRTUALSCREEN));
-    // AWM's own tooltips (the "Snip" one is still flying back) are left out of the picture
-    if let Ok(h) = FindWindowW(w!("AWMCard"), None) {
-        let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
-    }
-    // the screen as it is right now: the snip is of this, whatever moves afterwards
-    let sdc = GetDC(None);
-    let (bdc, bbmp, bpx) = dib(sdc, vw, vh);
-    let _ = BitBlt(bdc, 0, 0, vw, vh, Some(sdc), vx, vy, SRCCOPY | CAPTUREBLT);
-    let (ddc, dbmp, dpx) = dib(sdc, vw, vh);
-    ReleaseDC(None, sdc);
-    if bpx.is_null() || dpx.is_null() {
-        // no memory for a picture of the screens
-        crate::util::log("ezsnip: could not copy the screen");
-        for (dc, bmp) in [(bdc, bbmp), (ddc, dbmp)] {
-            let _ = DeleteDC(dc);
-            let _ = DeleteObject(bmp.into());
+    let held = HELD.with(|h| h.borrow_mut().take());
+    let held = match held {
+        Some(s) if (s.vx, s.vy, s.vw, s.vh) != screens() => {
+            s.free(); // a screen came or went meanwhile
+            None
         }
+        s => s,
+    };
+    // the snip is of this, whatever moves afterwards
+    let Some(shot) = held.or_else(|| Shot::take()) else { return };
+    let sdc = GetDC(None);
+    let (ddc, dbmp, dpx) = dib(sdc, shot.vw, shot.vh);
+    ReleaseDC(None, sdc);
+    if dpx.is_null() {
+        crate::util::log("ezsnip: could not darken the screen");
+        let _ = DeleteDC(ddc);
+        let _ = DeleteObject(dbmp.into());
+        shot.free();
         return;
     }
+    let Shot { vx, vy, vw, vh, dc: bdc, bmp: bbmp, px: bpx, wins } = shot;
     let n = (vw * vh * 4) as usize;
     let (src, dst) = (std::slice::from_raw_parts(bpx, n), std::slice::from_raw_parts_mut(dpx, n));
     let k = ((1.0 - DIM) * 256.0) as u32;
@@ -147,7 +226,6 @@ pub unsafe fn snip() {
         dst[i + 2] = ((src[i + 2] as u32 * k) >> 8) as u8;
         dst[i + 3] = 255;
     }
-    let wins = window_rects(vx, vy);
     let mut cur = POINT::default();
     let _ = GetCursorPos(&mut cur);
     let cursor = POINT { x: cur.x - vx, y: cur.y - vy };
@@ -206,7 +284,8 @@ pub unsafe fn snip() {
             apply(s);
         }
     });
-    let _ = SetForegroundWindow(base);
+    // (after a delay another program has the focus: this takes it all the same, for Esc)
+    crate::taskbar::bring_forward(base.0 as isize);
     let _ = SetFocus(Some(base));
     SetTimer(Some(base), TIMER, 30, None); // a fallback; frames come from the ticker
     // a tick every time the screen refreshes: posted messages go ahead of mouse input, so the
@@ -242,6 +321,22 @@ fn ease(t: f64) -> f64 {
     1.0 - (1.0 - t).powi(3)
 }
 
+/// A window that is in the way of nothing: AWM's tooltips (tucked away behind a bar), the flick
+/// overlay, and what AWM leaves out of the picture (the gallery and the editor), where a snip would
+/// get what is behind it. Its bars, menus and settings are windows like any other.
+fn passed_over(cls: &str, left_out: bool) -> bool {
+    cls == "FlickOverlay" || cls == "AWMCard" || (cls.starts_with("AWM") && left_out)
+}
+
+#[test]
+fn awms_own_windows_can_be_snipped_unless_they_are_not_in_the_picture() {
+    for cls in ["AWMSettings", "AWMTaskbar", "AWMStart", "AWMPopup", "Notepad"] {
+        assert!(!passed_over(cls, false), "{cls}");
+    }
+    assert!(passed_over("AWMGallery", true) && passed_over("AWMEzEdit", true) && passed_over("AWMCard", false) && passed_over("FlickOverlay", false));
+    assert!(!passed_over("Notepad", true));
+}
+
 /// Visible top-level windows, front to back, in overlay coordinates (for click-a-window).
 unsafe fn window_rects(vx: i32, vy: i32) -> Vec<RECT> {
     let mut v: Vec<RECT> = Vec::new();
@@ -252,10 +347,10 @@ unsafe fn window_rects(vx: i32, vy: i32) -> Vec<RECT> {
         let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
         let mut cloaked = 0u32;
         let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut u32 as *mut c_void, 4);
-        // AWM's own popups (tooltips tucked away behind a bar, the flick overlay...) are never
-        // what is meant; the bars themselves are
         let cls = crate::util::class_name(h);
-        let ours = (cls.starts_with("AWM") && cls != "AWMTaskbar") || cls == "FlickOverlay";
+        let mut out = 0u32;
+        let left_out = GetWindowDisplayAffinity(h, &mut out).is_ok() && out != WDA_NONE.0;
+        let ours = passed_over(&cls, left_out);
         // nor are invisible full-screen overlays other apps keep on top
         let mut wr = RECT::default();
         let _ = GetWindowRect(h, &mut wr);
@@ -422,6 +517,16 @@ unsafe fn finish(r: Option<RECT>) {
     });
 }
 
+/// The screen is still fading back: the editor (`id`) opens after that, or the fade would stand
+/// still while it does.
+pub fn wait_for_fade(id: u64) -> bool {
+    let busy = SNIP.with(|s| s.borrow().is_some());
+    if busy {
+        AFTER.set(Some(id));
+    }
+    busy
+}
+
 unsafe fn close_snip() {
     GEN.fetch_add(1, Ordering::AcqRel);
     PENDING.store(false, Ordering::Release);
@@ -436,6 +541,49 @@ unsafe fn close_snip() {
             let _ = DeleteObject(bmp.into());
         }
         let _ = DeleteObject(s.font.into());
+    }
+    if let Some(id) = AFTER.take() {
+        crate::ezimage::snipped(id);
+    }
+}
+
+/// Not a check but a measurement: `cargo test -- --ignored how_long`. With a full-screen game in
+/// front, GDI's copy of it stands still.
+#[test]
+#[ignore]
+fn how_long_a_snip_takes() {
+    unsafe {
+        let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let (vx, vy, vw, vh) = screens();
+        let sdc = GetDC(None);
+        let (dc, bmp, px) = dib(sdc, vw, vh);
+        let to = std::slice::from_raw_parts_mut(px, (vw * vh * 4) as usize);
+        let moved = |a: &[u8], b: &[u8]| a.chunks_exact(4).zip(b.chunks_exact(4)).filter(|(a, b)| a[..3] != b[..3]).count() as f64 * 100.0 / (vw * vh) as f64;
+        let mut last: Option<(Vec<u8>, Vec<u8>)> = None;
+        for i in 0..5 {
+            if i == 1 {
+                crate::screen::warm();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            let t = now_ms();
+            crate::screen::copy(to, vx, vy, vw, vh).unwrap();
+            let card_ms = now_ms() - t;
+            let card = to.to_vec();
+            let t = now_ms();
+            let _ = BitBlt(dc, 0, 0, vw, vh, Some(sdc), vx, vy, SRCCOPY | CAPTUREBLT);
+            let _ = GdiFlush();
+            let gdi_ms = now_ms() - t;
+            let gdi = to.to_vec();
+            if let Some((c, g)) = &last {
+                println!("graphics card {card_ms:.0} ms, moved {:.1}%; GDI {gdi_ms:.0} ms, moved {:.1}%", moved(c, &card), moved(g, &gdi));
+            } else {
+                println!("graphics card {card_ms:.0} ms (not ready); GDI {gdi_ms:.0} ms");
+            }
+            last = Some((card, gdi));
+        }
+        let _ = DeleteDC(dc);
+        let _ = DeleteObject(bmp.into());
+        ReleaseDC(None, sdc);
     }
 }
 

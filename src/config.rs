@@ -37,6 +37,8 @@ pub struct Cfg {
     pub pins_imported: bool,
     /// The taskbar's quick-settings order, top to bottom (media, ez, net, vol).
     pub qs_order: String,
+    /// The quick settings that are as small as tray icons ("ez,vol").
+    pub qs_small: String,
     /// Default bar thickness in 96-dpi pixels. Layers = how many icon cells fit across it.
     pub tb_thickness: i32,
     /// Smallest icon cell in 96-dpi pixels (cells stretch to fill the bar evenly).
@@ -58,14 +60,23 @@ pub struct Cfg {
     pub ez_image: bool,
     /// EZ Image also keeps copied image files.
     pub ez_files: bool,
+    /// EZ Image fetches GIFs that are copied in a browser, so that they move.
+    pub ez_gifs: bool,
+    /// Copying a link to an image copies the image.
+    pub ez_links: bool,
     /// EZ Image opens a new snip in the editor; off out of the box.
     pub ez_edit: bool,
     /// EZ Image keeps at most this many images.
     pub ez_max: u32,
     /// EZ Image deletes images this many minutes after their last edit; 0 = never.
     pub ez_expire_min: u32,
+    /// EZ Image waits this many seconds before a snip, and keeps doing that after one.
+    pub ez_delay: u32,
+    pub ez_delay_keep: bool,
     /// EZ Image doesn't keep copies for now.
     pub ez_paused: bool,
+    /// The editor's last used tool, colour and sizes (see ezedit::brush).
+    pub ez_brush: String,
     /// Start offers Hibernate (click twice); off out of the box.
     pub start_hibernate: bool,
     /// "Run as administrator"; off out of the box.
@@ -74,6 +85,8 @@ pub struct Cfg {
     pub off: bool,
     /// Start with Windows (kept in the ini too, so it can be put back after a move).
     pub autostart: Option<bool>,
+    /// Be the first of the programs that start with Windows; off out of the box.
+    pub start_first: bool,
     /// Where to write the debug log (also AWM_LOG).
     pub log: String,
 }
@@ -100,6 +113,7 @@ impl Default for Cfg {
             pins: String::new(),
             pins_imported: false,
             qs_order: String::new(),
+            qs_small: String::new(),
             tb_thickness: 112,
             tb_cell: 48,
             native_hidden: true,
@@ -110,14 +124,20 @@ impl Default for Cfg {
             progress: true,
             ez_image: true,
             ez_files: true,
+            ez_gifs: true,
+            ez_links: true,
             ez_edit: false,
             ez_max: 128,
             ez_expire_min: 0,
+            ez_delay: 0,
+            ez_delay_keep: false,
             ez_paused: false,
+            ez_brush: String::new(),
             start_hibernate: false,
             admin: false,
             off: false,
             autostart: None,
+            start_first: false,
             log: String::new(),
         }
     }
@@ -156,6 +176,7 @@ impl Cfg {
             "pins" => self.pins = v.to_string(),
             "pins_imported" => self.pins_imported = b,
             "qs_order" => self.qs_order = v.to_string(),
+            "qs_small" => self.qs_small = v.to_string(),
             "tb_thickness" => f.map(|x| self.tb_thickness = x as i32).unwrap_or(()),
             "tb_cell" => f.map(|x| self.tb_cell = (x as i32).max(24)).unwrap_or(()),
             "native_hidden" => self.native_hidden = b,
@@ -166,14 +187,20 @@ impl Cfg {
             "progress" => self.progress = b,
             "ez_image" => self.ez_image = b,
             "ez_files" => self.ez_files = b,
+            "ez_gifs" => self.ez_gifs = b,
+            "ez_links" => self.ez_links = b,
             "ez_edit" => self.ez_edit = b,
+            "ez_delay" => f.map(|x| self.ez_delay = x.clamp(0.0, crate::ezdelay::MAX as f64) as u32).unwrap_or(()),
+            "ez_delay_keep" => self.ez_delay_keep = b,
             "ez_paused" => self.ez_paused = b,
+            "ez_brush" => self.ez_brush = v.to_string(),
             "start_hibernate" => self.start_hibernate = b,
             "admin" => self.admin = b,
             "off" => self.off = b,
             "ez_max" => f.map(|x| self.ez_max = (x as u32).clamp(1, 1000)).unwrap_or(()),
             "ez_expire_min" => f.map(|x| self.ez_expire_min = x.max(0.0) as u32).unwrap_or(()),
             "autostart" => self.autostart = Some(b),
+            "start_first" => self.start_first = b,
             "log" => self.log = v.to_string(),
             _ => {}
         }

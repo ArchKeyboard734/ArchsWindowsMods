@@ -509,6 +509,72 @@ impl Qs {
     }
 }
 
+// ----- small quick settings: as big as a tray icon, and side by side like those -----
+
+fn parse_small(s: &str) -> Vec<Qs> {
+    s.split(',').filter_map(|t| QS_DEFAULT.iter().copied().find(|q| q.name() == t.trim())).collect()
+}
+
+fn is_small(q: Qs) -> bool {
+    QS_SMALL.with(|s| s.borrow().contains(&q))
+}
+
+fn set_small(which: &[Qs], small: bool) {
+    let names = QS_SMALL.with(|s| {
+        let mut s = s.borrow_mut();
+        *s = QS_DEFAULT.into_iter().filter(|q| if which.contains(q) { small } else { s.contains(q) }).collect();
+        s.iter().map(|q| q.name()).collect::<Vec<_>>().join(",")
+    });
+    config::ini_set("qs_small", &names);
+    kick();
+}
+
+pub fn all_small() -> bool {
+    QS_DEFAULT.into_iter().all(is_small)
+}
+
+pub fn set_all_small(on: bool) {
+    set_small(&QS_DEFAULT, on);
+}
+
+pub fn small_ez() -> bool {
+    is_small(Qs::Ez)
+}
+
+pub fn toggle_small_ez() {
+    set_small(&[Qs::Ez], !small_ez());
+}
+
+/// The rows the quick settings are in, and whether each is one of small icons: those go `across`
+/// in a row. Network and volume share a row where there is room (`pairs`).
+fn qs_lines(parts: &[Qs], small: impl Fn(Qs) -> bool, pairs: bool, across: usize) -> Vec<(Vec<Qs>, bool)> {
+    let mut rows: Vec<(Vec<Qs>, bool)> = Vec::new();
+    for &u in parts {
+        let two = |q: Qs| matches!(q, Qs::Net | Qs::Vol);
+        match rows.last_mut() {
+            Some((r, true)) if small(u) && r.len() < across => r.push(u),
+            Some((r, false)) if !small(u) && pairs && two(u) && r.len() == 1 && two(r[0]) => r.push(u),
+            _ => rows.push((vec![u], small(u))),
+        }
+    }
+    rows
+}
+
+#[test]
+fn small_quick_settings_share_rows_and_big_ones_stay_as_they_were() {
+    let all = QS_DEFAULT;
+    let none = |_: Qs| false;
+    assert_eq!(qs_lines(&all, none, false, 2).len(), 4);
+    let wide = qs_lines(&all, none, true, 4);
+    assert!(wide.len() == 3 && wide[2] == (vec![Qs::Net, Qs::Vol], false));
+    assert!(qs_lines(&all, |_| true, false, 2) == [(vec![Qs::Media, Qs::Ez], true), (vec![Qs::Net, Qs::Vol], true)]);
+    assert!(qs_lines(&all, |_| true, true, 4) == [(all.to_vec(), true)]);
+    // a big one in between splits them
+    let some = qs_lines(&all, |q| q != Qs::Ez, true, 4);
+    assert!(some == [(vec![Qs::Media], true), (vec![Qs::Ez], false), (vec![Qs::Net, Qs::Vol], true)]);
+    assert!(parse_small("vol, ez,what") == [Qs::Vol, Qs::Ez] && parse_small("").is_empty());
+}
+
 /// The saved order (top of the bar to bottom); parts it misses go where the default has them.
 fn parse_qs(s: &str) -> Vec<Qs> {
     let mut v: Vec<Qs> = s.split(',').filter_map(|t| QS_DEFAULT.iter().copied().find(|q| q.name() == t.trim())).collect();
@@ -528,6 +594,7 @@ fn qs_order() -> Vec<Qs> {
 thread_local! {
     static BARS: RefCell<Vec<Bar>> = const { RefCell::new(Vec::new()) };
     static QS_ORDER: RefCell<Vec<Qs>> = RefCell::new(QS_DEFAULT.to_vec());
+    static QS_SMALL: RefCell<Vec<Qs>> = const { RefCell::new(Vec::new()) };
     static SH: RefCell<Option<Shared>> = const { RefCell::new(None) };
     static ST: RefCell<Option<Settings>> = const { RefCell::new(None) };
     static INST: Cell<isize> = const { Cell::new(0) };
@@ -657,6 +724,7 @@ pub fn init(inst: HINSTANCE, cfg: &Cfg) {
         }
         SH.with(|s| *s.borrow_mut() = Some(sh));
         QS_ORDER.with(|o| *o.borrow_mut() = parse_qs(&cfg.qs_order));
+        QS_SMALL.with(|s| *s.borrow_mut() = parse_small(&cfg.qs_small));
         if cfg.taskbar_enabled {
             create_all();
             apply_native();
@@ -1088,6 +1156,9 @@ unsafe fn native_windows() -> Vec<HWND> {
 }
 
 unsafe fn set_native_hidden(hide: bool) {
+    if hide && crate::crash::dying() {
+        return;
+    }
     let mut abd: APPBARDATA = zeroed();
     abd.cbSize = size_of::<APPBARDATA>() as u32;
     let state = SHAppBarMessage(ABM_GETSTATE, &mut abd) as i32;
@@ -1118,7 +1189,7 @@ unsafe fn set_native_hidden(hide: bool) {
 /// flash into view.
 unsafe extern "system" fn native_shown(_: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, hwnd: HWND, id_object: i32, _: i32, _: u32, _: u32) {
     // 0 = the window itself; NATIVE_ORIG is set only while AWM keeps them hidden
-    if id_object != 0 || hwnd.0.is_null() || NATIVE_ORIG.load(Ordering::Relaxed) < 0 {
+    if id_object != 0 || hwnd.0.is_null() || NATIVE_ORIG.load(Ordering::Relaxed) < 0 || crate::crash::dying() {
         return;
     }
     if matches!(class_name(hwnd).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
@@ -1278,15 +1349,20 @@ pub unsafe fn open_start_from_key() -> bool {
     }
 }
 
+/// Just show the Windows taskbars.
+pub unsafe fn show_native() {
+    for h in native_windows() {
+        let _ = ShowWindow(h, SW_SHOWNA);
+    }
+}
+
 /// Give the Windows taskbars back (also reachable as `awm.exe --restore`).
 pub unsafe fn restore_native() {
     crate::progress::repair();
     if NATIVE_ORIG.load(Ordering::Relaxed) >= 0 {
         set_native_hidden(false);
     } else {
-        for h in native_windows() {
-            let _ = ShowWindow(h, SW_SHOWNA);
-        }
+        show_native();
     }
 }
 
@@ -1392,35 +1468,31 @@ fn layout(bar: &Bar, sh: &Shared, cell_dip: i32) -> Layout {
             Qs::Vol => show_vol,
         })
         .collect();
-    let mut rows: Vec<Vec<Qs>> = Vec::new();
-    for u in units {
-        let pairs = side_by_side
-            && matches!(u, Qs::Net | Qs::Vol)
-            && rows.last().map(|r| r.len() == 1 && matches!(r[0], Qs::Net | Qs::Vol)).unwrap_or(false);
-        if pairs {
-            rows.last_mut().unwrap().push(u);
-        } else {
-            rows.push(vec![u]);
-        }
-    }
+    let rows = qs_lines(&units, is_small, side_by_side, tcols as usize);
+    let row_len = |small: bool| if small { tcell } else { qcell };
     let qs_v1 = length - clock_len;
-    let media_v0 = qs_v1 - rows.len() as i32 * qcell; // top of the quick settings
+    let media_v0 = qs_v1 - rows.iter().map(|r| row_len(r.1)).sum::<i32>(); // top of the quick settings
     let (mut wifi, mut vol) = (R::default(), R::default());
     let mut qs_items: Vec<(R, Hit)> = Vec::new();
     let mut qs_rows: Vec<(Qs, i32)> = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        let v0 = media_v0 + i as i32 * qcell;
-        let v1 = v0 + qcell;
+    let mut v1 = media_v0;
+    for (row, small) in &rows {
+        let v0 = v1;
+        v1 = v0 + row_len(*small);
         let n = row.len() as i32;
         for (k, u) in row.iter().enumerate() {
-            let (u0, u1) = (off + usable * k as i32 / n, off + usable * (k as i32 + 1) / n);
+            let (u0, u1) = if *small {
+                (off + k as i32 * tcell, off + (k as i32 + 1) * tcell) // where a tray icon would be
+            } else {
+                (off + usable * k as i32 / n, off + usable * (k as i32 + 1) / n)
+            };
             let r = m(u0, v0, u1, v1);
             qs_rows.push((*u, v0));
             match u {
                 Qs::Net => wifi = r,
                 Qs::Vol => vol = r,
                 Qs::Ez => qs_items.push((r, Hit::Ez)),
-                Qs::Media if side_by_side => {
+                Qs::Media if side_by_side && !small => {
                     qs_items.push((m(off, v0, off + usable / 2, v1), Hit::MediaPlay));
                     qs_items.push((m(off + usable / 2, v0, off + usable, v1), Hit::MediaNext));
                 }
@@ -1434,8 +1506,7 @@ fn layout(bar: &Bar, sh: &Shared, cell_dip: i32) -> Layout {
         (true, false) => wifi,
         _ => vol,
     };
-    let bsz = (18.0 * s) as i32;
-    let pad2 = (2.0 * s) as i32;
+    let (bsz, pad2) = if is_small(Qs::Net) { ((11.0 * s) as i32, 0) } else { ((18.0 * s) as i32, (2.0 * s) as i32) };
     let badge = if wifi.w() > 0 { R { l: wifi.r - bsz - pad2, t: wifi.b - bsz - pad2, r: wifi.r - pad2, b: wifi.b - pad2 } } else { R::default() };
     let tray_v1 = media_v0 - gap;
     let tray_v0 = tray_v1 - tray_len;
@@ -1705,17 +1776,18 @@ fn item_rect(lay: &Layout, h: Hit) -> Option<R> {
 // ============================================================================
 struct AppIcon {
     size: i32,
+    small: Option<Vec<(Col, f32)>>, // size x size colours and opacities, of an icon bigger than that
     shadow: Vec<(i32, i32, f32)>, // offsets from the icon's top left and opacity
 }
 
 unsafe fn app_icon(icon: HICON) -> AppIcon {
-    let mut size = 32;
+    let mut full = 32;
     let mut ii: ICONINFO = zeroed();
     if GetIconInfo(icon, &mut ii).is_ok() {
         let mut bm: BITMAP = zeroed();
         let bmp = if !ii.hbmColor.is_invalid() { ii.hbmColor } else { ii.hbmMask };
         if GetObjectW(bmp.into(), size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut c_void)) != 0 {
-            size = bm.bmWidth.clamp(16, 64);
+            full = bm.bmWidth.clamp(16, 512);
         }
         if !ii.hbmColor.is_invalid() {
             let _ = DeleteObject(ii.hbmColor.into());
@@ -1724,23 +1796,69 @@ unsafe fn app_icon(icon: HICON) -> AppIcon {
             let _ = DeleteObject(ii.hbmMask.into());
         }
     }
+    // some apps give their window an icon of 512 pixels: no bigger on the bar than the others
+    let size = full.min(GetSystemMetrics(SM_CXICON).max(16));
     // Draw on black and white. The difference is how much background shows through,
     // for both alpha icons and old-style masked icons. GDI's alpha byte isn't reliable.
-    let mut back = Back::new(size * 2, size);
-    for row in back.px_mut().chunks_exact_mut(2 * size as usize) {
-        row[..size as usize].fill(0);
-        row[size as usize..].fill(0xffffff);
+    let mut back = Back::new(full * 2, full);
+    for row in back.px_mut().chunks_exact_mut(2 * full as usize) {
+        row[..full as usize].fill(0);
+        row[full as usize..].fill(0xffffff);
     }
-    let black = DrawIconEx(back.dc, 0, 0, icon, size, size, 0, None, DI_NORMAL);
-    let white = DrawIconEx(back.dc, size, 0, icon, size, size, 0, None, DI_NORMAL);
+    let black = DrawIconEx(back.dc, 0, 0, icon, full, full, 0, None, DI_NORMAL);
+    let white = DrawIconEx(back.dc, full, 0, icon, full, full, 0, None, DI_NORMAL);
     let _ = GdiFlush();
-    let shadow = if black.is_ok() && white.is_ok() {
-        icon_shadow(back.px(), size as usize)
-    } else {
-        Vec::new()
-    };
+    let (mut shadow, mut small) = (Vec::new(), None);
+    if black.is_ok() && white.is_ok() && !back.px().is_empty() {
+        if full > size {
+            let px = shrink(back.px(), full as usize, size as usize);
+            shadow = icon_shadow(&px, size as usize);
+            small = Some(see_through(&px, size as usize));
+        } else {
+            shadow = icon_shadow(back.px(), size as usize);
+        }
+    }
     back.free();
-    AppIcon { size, shadow }
+    AppIcon { size, small, shadow }
+}
+
+/// An icon drawn on black and, next to it, on white: from `full` to `size` pixels, each the
+/// average of the ones it covers (DrawIconEx skips pixels, which leaves ragged edges).
+fn shrink(px: &[u32], full: usize, size: usize) -> Vec<u32> {
+    let r = full as f32 / size as f32;
+    // the pixels that new pixel `i` covers, and how much of each
+    let covers = |i: usize| {
+        let (a, b) = (i as f32 * r, (i + 1) as f32 * r);
+        (a as usize..(b.ceil() as usize).min(full)).map(move |j| (j, (b.min(j as f32 + 1.0) - a.max(j as f32)).max(0.0)))
+    };
+    let mut out = vec![0; 2 * size * size];
+    for (i, o) in out.iter_mut().enumerate() {
+        let (x, y) = (i % (2 * size), i / (2 * size));
+        let left = if x < size { 0 } else { full };
+        let (mut sum, mut all) = ([0f32; 3], 0f32);
+        for (sy, wy) in covers(y) {
+            for (sx, wx) in covers(x % size) {
+                let p = px[sy * 2 * full + left + sx];
+                for (k, v) in sum.iter_mut().enumerate() {
+                    *v += wx * wy * ((p >> (8 * k)) & 255) as f32;
+                }
+                all += wx * wy;
+            }
+        }
+        *o = (0..3).map(|k| ((sum[k] / all).round() as u32) << (8 * k)).sum();
+    }
+    out
+}
+
+/// The colours and opacities of an icon drawn on black and, next to it, on white.
+fn see_through(px: &[u32], size: usize) -> Vec<(Col, f32)> {
+    let at = |i: usize| {
+        let (b, w) = (px[i], px[i + size]);
+        let a = 1.0 - (w & 255).saturating_sub(b & 255) as f32 / 255.0;
+        let ch = |sh: u32| if a > 0.0 { (((b >> sh) & 255) as f32 / a).round().min(255.0) as u32 } else { 0 };
+        (c(ch(16), ch(8), ch(0)), a)
+    };
+    (0..size * size).map(|i| at(i / size * 2 * size + i % size)).collect()
 }
 
 // A centred two-pixel blur keeps white strokes visible against the white selector.
@@ -1801,6 +1919,30 @@ fn white_icon_casts_a_soft_shadow_on_white() {
         assert!(row[3] < row[2] && row[2] < 255);
         assert_eq!(row[4], 255);
         assert_eq!(row[12], row[3]);
+    }
+}
+
+#[test]
+fn a_huge_icon_is_as_big_as_the_others() {
+    // 512 pixels: red, but see-through in the left quarter
+    let mut pixels = vec![0u32; 512 * 512];
+    for row in pixels.chunks_exact_mut(512) {
+        row[128..].fill(0xffff0000);
+    }
+    unsafe {
+        let icon = CreateIcon(None, 512, 512, 1, 32, vec![0; 512 * 64].as_ptr(), pixels.as_ptr().cast()).unwrap();
+        let n = GetSystemMetrics(SM_CXICON);
+        let mut back = Back::new(100, 100);
+        back.px_mut().fill(0x00ff00);
+        assert_eq!(draw_app_icon(&back.canvas(), back.dc, &mut HashMap::new(), icon.0 as isize, ' ', 50, 50, 1.0), n);
+        let _ = GdiFlush();
+        let row: Vec<u32> = back.px()[50 * 100..51 * 100].iter().map(|p| p & 0xffffff).collect();
+        back.free();
+        let _ = DestroyIcon(icon);
+        let l = (50 - n / 2) as usize;
+        let (red, end) = (l + n as usize / 4, l + n as usize);
+        assert!(row[red..end].iter().all(|p| *p == 0xff0000), "{row:x?}");
+        assert_eq!((row[l], row[end + 3]), (0x00ff00, 0x00ff00)); // what is behind it, also around it
     }
 }
 
@@ -2232,7 +2374,14 @@ unsafe fn draw_app_icon(
         for &(x, y, a) in &app.shadow {
             cv.blend(l + x, t + y, c(0, 0, 0), a);
         }
-        let _ = DrawIconEx(dc, l, t, handle, app.size, app.size, 0, None, DI_NORMAL);
+        if let Some(px) = &app.small {
+            let _ = GdiFlush();
+            for (i, &(col, a)) in px.iter().enumerate().filter(|(_, p)| p.1 > 0.0) {
+                cv.blend(l + i as i32 % app.size, t + i as i32 / app.size, col, a);
+            }
+        } else {
+            let _ = DrawIconEx(dc, l, t, handle, app.size, app.size, 0, None, DI_NORMAL);
+        }
         app.size
     } else {
         let hs = (15.0 * s) as i32;
@@ -2500,19 +2649,21 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, icons: &mut HashMap<i
             }
             Hit::Media => {
                 // the cover (or a note when the player gives none); a small badge shows it is paused
-                let side = (32.0 * s).round() as i32;
+                let small = is_small(Qs::Media);
+                let side = (if small { 18.0 } else { 32.0 } * s).round() as i32;
+                let rad = if small { 3.0 } else { 6.0 } * s;
                 let (l, t) = (cx - side / 2, cy - side / 2);
                 match crate::media::cover() {
-                    Some(px) => crate::media::draw_cover(&cv, &px, sh.media.cover_ver, l, t, side, 6.0 * s, 1.0),
+                    Some(px) => crate::media::draw_cover(&cv, &px, sh.media.cover_ver, l, t, side, rad, 1.0),
                     None => {
-                        cv.rrect(R { l, t, r: l + side, b: t + side }, 6.0 * s, c(60, 60, 60), 1.0);
+                        cv.rrect(R { l, t, r: l + side, b: t + side }, rad, c(60, 60, 60), 1.0);
                         crate::media::glyph_note(&cv, cx as f32, cy as f32, side as f32 * 0.62, TEXT);
                     }
                 }
                 if !sh.media.playing {
-                    let br = 8.0 * s;
+                    let br = if small { 5.0 } else { 8.0 } * s;
                     let (bx, by) = ((l + side) as f32 - br * 0.55, (t + side) as f32 - br * 0.55);
-                    cv.disc(bx, by, br + 1.5 * s, BG, 1.0);
+                    cv.disc(bx, by, br + if small { 1.0 } else { 1.5 } * s, BG, 1.0);
                     cv.disc(bx, by, br, c(236, 236, 236), 1.0);
                     crate::media::glyph_pause(&cv, bx, by, br * 1.05, BG);
                 }
@@ -2530,7 +2681,7 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, icons: &mut HashMap<i
                 crate::media::glyph_skip(&cv, cx as f32, cy as f32, 22.0 * s, 1.0, col);
             }
             Hit::Ez => {
-                cv.scissors(cx as f32, cy as f32, 20.0 * s as f32, TEXT);
+                cv.scissors(cx as f32, cy as f32, if is_small(Qs::Ez) { 15.0 } else { 20.0 } * s, TEXT);
             }
             _ => {}
         }
@@ -2548,7 +2699,8 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, icons: &mut HashMap<i
     let net = &sh.net;
     let au = &sh.audio;
     let (wx, wy) = (((lay.wifi.l + lay.wifi.r) / 2) as f32, ((lay.wifi.t + lay.wifi.b) / 2) as f32);
-    let gs = 26.0 * s;
+    let size = |q: Qs| if is_small(q) { 17.0 } else { 26.0 } * s;
+    let gs = size(Qs::Net);
     // (a part hidden in "Customise taskbar" has an empty rect)
     if lay.wifi.w() > 0 {
     if net.wifi_up {
@@ -2575,7 +2727,7 @@ unsafe fn paint(bar: &mut Bar, sh: &Shared, cell_dip: i32, icons: &mut HashMap<i
     cv.speaker(
         ((lay.vol.l + lay.vol.r) / 2) as f32,
         ((lay.vol.t + lay.vol.b) / 2) as f32,
-        gs,
+        size(Qs::Vol),
         au.vol,
         au.muted || !au.has_out,
         TEXT,
@@ -2844,6 +2996,33 @@ unsafe extern "system" fn fg_cb(_h: HWND, _m: u32, _id: usize, _t: u32) {
     }
 }
 
+/// Tells Start which app is used, once for every time it comes to the front. Only when it stays
+/// there for a moment: not what Alt+Tab passes on its way.
+fn note_use(fg: isize) {
+    thread_local! {
+        /// (the window in front, since when, Start knows)
+        static FRONT: Cell<(isize, f64, bool)> = const { Cell::new((0, 0.0, true)) };
+    }
+    if fg == -1 {
+        return; // one of our own popups: whatever is under it is still the one that is used
+    }
+    let (win, since, told) = FRONT.get();
+    if win != fg {
+        FRONT.set((fg, now_ms(), false));
+    } else if !told && now_ms() - since > 3000.0 {
+        FRONT.set((win, since, true));
+        let target = SH.with(|s| {
+            s.try_borrow().ok().and_then(|b| {
+                let who = &b.as_ref()?.entries.iter().find(|e| e.hwnd == win)?.who;
+                Some(who.ids.iter().find(|id| id.contains('!')).map_or_else(|| who.path.clone(), |id| format!("{APPS_FOLDER}{id}")))
+            })
+        });
+        if let Some(t) = target.filter(|t| !t.is_empty()) {
+            crate::start::in_front(&t);
+        }
+    }
+}
+
 unsafe fn refresh() {
     if BARS.with(|b| b.try_borrow().map(|b| b.is_empty()).unwrap_or(true)) {
         return;
@@ -2903,7 +3082,7 @@ unsafe fn refresh() {
     let tray = if tick % 3 == 1 { Some(traymirror::scan()) } else { None };
     let audio = sysinfo::audio();
     let net = sysinfo::net();
-    if st(|s| s.enabled && s.native_hidden) {
+    if st(|s| s.enabled && s.native_hidden) && !crate::crash::dying() {
         for h in native_windows() {
             if IsWindowVisible(h).as_bool() {
                 let _ = ShowWindow(h, SW_HIDE);
@@ -2936,6 +3115,7 @@ unsafe fn refresh() {
             .unwrap_or(false),
         Err(_) => false,
     });
+    note_use(fg);
     // buttons handed from a closed window to its successor keep their place and animation
     let handovers = SH.with(|s| s.try_borrow_mut().ok().and_then(|mut b| b.as_mut().map(|sh| std::mem::take(&mut sh.handovers)))).unwrap_or_default();
     if !handovers.is_empty() {
@@ -3204,6 +3384,7 @@ enum Act {
     StartMenu(R, Edge, f64),
     VolMenu,
     NetMenu,
+    MediaMenu(R, Edge, f64),
     MediaCmd(u8),
     Snip,
     Gallery(R, Edge, f64),
@@ -3255,7 +3436,8 @@ fn action_for(bar: &Bar, sh: &Shared, lay: &Layout, h: Hit, right: bool) -> Act 
         (Hit::Ez, true) => Act::Gallery(sr(item_rect(lay, Hit::Ez).unwrap_or_default()), bar.cfg.edge, bar.scale),
         (Hit::MediaPlay, false) => Act::MediaCmd(0),
         (Hit::MediaNext, false) => Act::MediaCmd(1),
-        (Hit::Media | Hit::MediaPlay | Hit::MediaNext, _) => Act::Popup(Kind::Media, sr(item_rect(lay, h).unwrap_or_default()), bar.cfg.edge, bar.scale, Vec::new()),
+        (Hit::Media | Hit::MediaPlay | Hit::MediaNext, true) => Act::MediaMenu(sr(item_rect(lay, h).unwrap_or_default()), bar.cfg.edge, bar.scale),
+        (Hit::Media, false) => Act::Popup(Kind::Media, sr(item_rect(lay, h).unwrap_or_default()), bar.cfg.edge, bar.scale, Vec::new()),
         _ => Act::None,
     }
 }
@@ -3292,12 +3474,20 @@ unsafe fn perform(act: Act, hwnd: HWND) {
         Act::Activate(h) => {
             let w = HWND(h as *mut c_void);
             let fg_win = GetForegroundWindow();
-            let fg = if fg_win.0.is_null() { 0 } else { GetAncestor(fg_win, GA_ROOTOWNER).0 as isize };
+            let fg = if fg_win.0.is_null() {
+                0
+            } else if matches!(class_name(fg_win).as_str(), "AWMTaskbar" | "AWMCard") {
+                // a click on the bar can take the focus from AWM's own windows (never from another
+                // program's): the one that had it is still the one in front
+                SH.with(|s| s.try_borrow().ok().and_then(|b| b.as_ref().map(|sh| sh.active))).unwrap_or(0)
+            } else {
+                GetAncestor(fg_win, GA_ROOTOWNER).0 as isize
+            };
             if IsIconic(w).as_bool() {
                 let _ = ShowWindow(w, SW_RESTORE);
                 let _ = SetForegroundWindow(w);
             } else if fg == h {
-                let _ = ShowWindow(w, SW_MINIMIZE);
+                minimize(w);
             } else {
                 let _ = SetForegroundWindow(w);
             }
@@ -3377,8 +3567,8 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                     match cmd {
                         1 => perform(Act::Launch(path.clone()), hwnd),
                         2 => unpin(&path),
-                        3 => shell_run("runas", &path, ""),
-                        4 => shell_run("open", "explorer.exe", &format!("/select,\"{path}\"")),
+                        3 => crate::open::as_admin(&path, ""),
+                        4 => crate::open::explorer(&format!("/select,\"{path}\"")),
                         _ => {}
                     }
                 }),
@@ -3431,7 +3621,7 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                             let _ = SetForegroundWindow(w);
                         }
                         101 => {
-                            let _ = ShowWindow(w, SW_MINIMIZE);
+                            minimize(w);
                         }
                         102 => {
                             let _ = ShowWindow(w, SW_MAXIMIZE);
@@ -3460,7 +3650,7 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                             }
                         }
                         107 => perform(Act::Launch(path.clone()), hwnd),
-                        108 => shell_run("open", "explorer.exe", &format!("/select,\"{path}\"")),
+                        108 => crate::open::explorer(&format!("/select,\"{path}\"")),
                         109 => {
                             for x in &same {
                                 let _ = PostMessageW(Some(HWND(*x as *mut c_void)), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -3517,7 +3707,7 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                         50 => sysinfo::open_uri("ms-settings:dateandtime"),
                         60..=62 => arrange(mon, (cmd - 60) as u8),
                         63 => win_combo(b'D'),
-                        64 => shell_run("open", "taskmgr.exe", ""),
+                        64 => crate::open::tool("taskmgr.exe", ""),
                         _ => {}
                     }
                 }),
@@ -3561,17 +3751,17 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                     match cmd {
                         1 => sysinfo::open_uri("ms-settings:appsfeatures"),
                         2 => sysinfo::open_uri("ms-settings:powersleep"),
-                        3 => shell_run("open", "eventvwr.msc", ""),
+                        3 => crate::open::tool("eventvwr.msc", ""),
                         4 => sysinfo::open_uri("ms-settings:about"),
-                        5 => shell_run("open", "devmgmt.msc", ""),
-                        6 => shell_run("open", "control.exe", "ncpa.cpl"),
-                        7 => shell_run("open", "diskmgmt.msc", ""),
-                        8 => shell_run("open", "compmgmt.msc", ""),
-                        9 => shell_run("open", "powershell.exe", ""),
-                        10 => shell_run("runas", "powershell.exe", ""),
-                        11 => shell_run("open", "taskmgr.exe", ""),
+                        5 => crate::open::tool("devmgmt.msc", ""),
+                        6 => crate::open::tool("control.exe", "ncpa.cpl"),
+                        7 => crate::open::tool("diskmgmt.msc", ""),
+                        8 => crate::open::tool("compmgmt.msc", ""),
+                        9 => crate::open::tool(POWERSHELL, ""),
+                        10 => crate::open::as_admin(&crate::open::system(POWERSHELL), ""),
+                        11 => crate::open::tool("taskmgr.exe", ""),
                         12 => sysinfo::open_uri("ms-settings:"),
-                        13 => shell_run("open", "explorer.exe", ""),
+                        13 => crate::open::explorer(""),
                         14 => crate::start::open(anchor, edge, scale),
                         15 => win_combo(b'R'),
                         16 => win_combo(b'D'),
@@ -3588,15 +3778,18 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                 MenuItem::new(3, "Sounds"),
                 MenuItem::sep(),
                 MenuItem::new(4, if muted { "Unmute" } else { "Mute" }),
+                MenuItem::sep(),
+                small_item(Qs::Vol),
             ];
             show_menu(
                 hwnd,
                 items,
                 Box::new(move |cmd| unsafe {
                     match cmd {
-                        1 => shell_run("open", "sndvol.exe", ""),
+                        1 => crate::open::tool("sndvol.exe", ""),
                         2 => sysinfo::open_uri("ms-settings:sound"),
-                        3 => shell_run("open", "control.exe", "mmsys.cpl,,2"),
+                        3 => crate::open::tool("control.exe", "mmsys.cpl,,2"),
+                        SMALL_ID => set_small(&[Qs::Vol], !is_small(Qs::Vol)),
                         4 => {
                             sysinfo::toggle_mute();
                             refresh();
@@ -3612,21 +3805,51 @@ unsafe fn perform(act: Act, hwnd: HWND) {
                 MenuItem::new(1, "Network & Internet settings"),
                 MenuItem::new(2, "Open Network Connections"),
                 MenuItem::new(3, "Wi-Fi settings"),
+                MenuItem::sep(),
+                small_item(Qs::Net),
             ];
             show_menu(
                 hwnd,
                 items,
-                Box::new(move |cmd| unsafe {
+                Box::new(move |cmd| {
                     match cmd {
                         1 => sysinfo::open_uri("ms-settings:network"),
-                        2 => shell_run("open", "control.exe", "ncpa.cpl"),
+                        2 => crate::open::tool("control.exe", "ncpa.cpl"),
                         3 => sysinfo::open_uri("ms-settings:network-wifi"),
+                        SMALL_ID => set_small(&[Qs::Net], !is_small(Qs::Net)),
                         _ => {}
                     }
                 }),
             );
         }
+        Act::MediaMenu(anchor, edge, scale) => {
+            crate::hovercard::hide_now();
+            show_menu(
+                hwnd,
+                vec![MenuItem::new(1, "Show the player"), MenuItem::sep(), small_item(Qs::Media)],
+                Box::new(move |cmd| match cmd {
+                    1 => quick::open(Kind::Media, anchor, edge, scale, Vec::new()),
+                    SMALL_ID => set_small(&[Qs::Media], !is_small(Qs::Media)),
+                    _ => {}
+                }),
+            );
+        }
     }
+}
+
+/// Minimise a window, also one that has no button for it or doesn't want to.
+unsafe fn minimize(w: HWND) {
+    let _ = ShowWindow(w, SW_MINIMIZE);
+    if !IsIconic(w).as_bool() && IsWindowVisible(w).as_bool() {
+        let _ = ShowWindow(w, SW_FORCEMINIMIZE);
+    }
+}
+
+/// "Small icon" in the menu of a quick setting.
+const SMALL_ID: usize = 90;
+
+fn small_item(q: Qs) -> MenuItem {
+    MenuItem::new(SMALL_ID, "Small icon").checked(is_small(q))
 }
 
 /// Opens the taskbar-styled context menu at the pointer; `cb` gets the chosen item's id.
@@ -3775,12 +3998,7 @@ unsafe fn app_pid(w: HWND) -> u32 {
     0
 }
 
-/// ShellExecute with a verb ("open", "runas") on a file, program, .msc/.cpl or URI.
-unsafe fn shell_run(verb: &str, file: &str, args: &str) {
-    let (v, f, a) = (wz(verb), wz(file), wz(args));
-    let ap = if args.is_empty() { PCWSTR::null() } else { PCWSTR(a.as_ptr()) };
-    ShellExecuteW(None, PCWSTR(v.as_ptr()), PCWSTR(f.as_ptr()), ap, PCWSTR::null(), SW_SHOWNORMAL);
-}
+const POWERSHELL: &str = "WindowsPowerShell\\v1.0\\powershell.exe";
 
 /// Presses Win+<key> (marked so our own Windows-key hook lets it through untouched).
 unsafe fn win_combo(vk: u8) {
@@ -3932,8 +4150,12 @@ unsafe fn tip_visible() -> bool {
 
 /// A live preview of a window next to its taskbar button, like the Windows taskbar's thumbnails.
 /// False when the window can't be previewed (minimised), so the caller shows a plain tooltip.
-unsafe fn show_peek(win: isize, title: &str, anchor: R, edge: Edge, scale: f64) -> bool {
-    crate::hovercard::show(title, Some(win), anchor, edge, scale);
+/// When its app has media (`player`), the controls for that are under the title.
+unsafe fn show_peek(win: isize, title: &str, player: Option<String>, anchor: R, edge: Edge, scale: f64) -> bool {
+    match player {
+        Some(p) => crate::hovercard::show_playing(title, win, p, anchor, edge, scale),
+        None => crate::hovercard::show(title, Some(win), anchor, edge, scale),
+    }
     true
 }
 
@@ -4097,7 +4319,11 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             1 => format!("USB drive ({}:) · click to eject", sh.net.drives[0].letter),
                             n => format!("{n} USB drives · click to eject"),
                         },
-                        Hit::Ez => "Snip · flick out for recent images".to_string(),
+                        Hit::Ez => match crate::ezdelay::secs() {
+                            _ if crate::ezdelay::counting() => "Click to stop the countdown".to_string(),
+                            0 => "Snip · flick out for recent images".to_string(),
+                            s => format!("Snip in {s} s · flick out for recent images"),
+                        },
                         Hit::Wifi => {
                             if sh.net.wifi_up {
                                 format!("{} ({}%)", sh.net.ssid, sh.net.signal)
@@ -4131,20 +4357,29 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         _ => return None,
                     };
                     let sr = screen_rect(bar, r);
-                    let win = if let Hit::Win(w) = h { Some(w) } else { None };
-                    Some((text, sr, bar.cfg.edge, bar.scale, win, h == Hit::Media))
+                    let win = if let Hit::Win(w) = h {
+                        let who = sh.entries.iter().find(|e| e.hwnd == w).map(|e| &e.who);
+                        Some((w, who.and_then(|who| crate::media::player_of(&who.path, &who.ids))))
+                    } else {
+                        None
+                    };
+                    Some((text, sr, bar.cfg.edge, bar.scale, win, h == Hit::Media, h == Hit::Ez))
                 })
                 .flatten();
-                if let Some((text, sr, edge, scale, _, true)) = job.clone() {
+                let on_ez = job.as_ref().is_some_and(|j| j.6);
+                if let Some((text, sr, edge, scale, _, true, _)) = job.clone() {
                     // the cover: its title with buttons to pause and skip, which can be clicked
                     crate::hovercard::show_media(&text, sr, edge, scale);
-                } else if let Some((text, sr, edge, scale, win, _)) = job {
+                } else if let Some((text, sr, edge, scale, win, _, _)) = job {
                     // open windows get a live preview; minimised ones and everything else a tooltip
-                    if !win.map(|w| show_peek(w, &text, sr, edge, scale)).unwrap_or(false) {
+                    if !win.map(|(w, player)| show_peek(w, &text, player, sr, edge, scale)).unwrap_or(false) {
                         show_tip(&text, sr, edge, scale);
                     }
                 } else {
                     hide_tip(); // nothing to show here (any more)
+                }
+                if on_ez {
+                    crate::ezsnip::leave_out_card(); // already, for when the scissors are pressed
                 }
             }
             LRESULT(0)
@@ -4296,6 +4531,9 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let new = if h == Hit::None { None } else { Some(h) };
                 if new != bar.hover {
                     bar.hover = new;
+                    if new == Some(Hit::Ez) {
+                        crate::screen::warm(); // a snip may be next
+                    }
                     let _ = KillTimer(Some(bar.hwnd), TIMER_TIP);
                     // once a tooltip/preview is up, the next one follows the pointer straight away
                     let quick = tip_visible();
@@ -4354,6 +4592,7 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                 }
                 Mv::Gallery(anchor, edge, scale) => {
+                    crate::ezsnip::forget();
                     hide_tip();
                     if !crate::ezgallery::just_closed() {
                         crate::ezgallery::open(anchor, edge, scale);
@@ -4416,6 +4655,9 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 SetCapture(bar.hwnd);
                 h
             });
+            if on == Some(Hit::Ez) {
+                crate::ezsnip::hold(); // what is on the screen now is what gets snipped
+            }
             crate::ezedit::bar_clicked(match on {
                 Some(Hit::Win(w)) => Some(w),
                 _ => None,
@@ -4454,6 +4696,7 @@ unsafe extern "system" fn tb_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             })
             .unwrap_or(Act::None);
             perform(act, hwnd);
+            crate::ezsnip::forget();
             LRESULT(0)
         }
         WM_RBUTTONUP | WM_MBUTTONUP => {
@@ -4792,6 +5035,14 @@ impl Before {
 pub unsafe fn launch_process(target: &str, exe: Option<&str>, icon: isize) {
     let file = wz(target);
     let before = Before::now();
+    if crate::admin::elevated() {
+        // Explorer starts it, so that it isn't an administrator as well; there is no process to keep
+        crate::open::open(target, "");
+        let previous = LAUNCH_ID.with(|id| id.get());
+        mark_launching_app(exe, icon);
+        before.apply(previous);
+        return;
+    }
     let mut info: SHELLEXECUTEINFOW = zeroed();
     info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
     info.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -4816,6 +5067,9 @@ pub unsafe fn launch_process(target: &str, exe: Option<&str>, icon: isize) {
 pub unsafe fn launch_store(target: &str, icon: isize) {
     use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_LOCAL_SERVER};
     let Some(id) = target.strip_prefix(APPS_FOLDER) else { return };
+    if crate::admin::elevated() {
+        return launch_process(target, Some(target), icon);
+    }
     let before = Before::now();
     let name = wz(id);
     let pid = CoCreateInstance::<_, IApplicationActivationManager>(&ApplicationActivationManager, None, CLSCTX_LOCAL_SERVER)
@@ -4999,7 +5253,7 @@ impl IDropTarget_Impl for BarDrop_Impl {
                     let files = dropped_files(obj);
                     if !files.is_empty() {
                         let args = files.iter().map(|f| format!("\"{f}\"")).collect::<Vec<_>>().join(" ");
-                        shell_run("open", &exe, &args);
+                        crate::open::open(&exe, &args);
                         mark_launching(&exe);
                         effect = DROPEFFECT_COPY;
                     }
@@ -5200,4 +5454,266 @@ fn attention_busy(now: f64) -> bool {
         });
         a.values().any(|x| x.1.is_some() || now - x.0 < ATTN_FLASH_MS * ATTN_FLASHES + ATTN_SHRINK_MS + 50.0)
     })
+}
+
+/// The README's pictures of the taskbar (see pictures.rs). Not checks: they only draw.
+#[cfg(test)]
+mod readme {
+    use super::*;
+    use crate::pictures::{self, S};
+
+    const PANEL: i32 = 330; // everything here is in 96-dpi pixels, drawn S times as big
+    const GAP: i32 = 20;
+    const TRAY: [&str; 6] = ["tray cloud", "tray shield", "tray headset", "tray chat", "tray sync", "tray drop"];
+    const VOLUME: f32 = 0.6;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Is {
+        Pinned,
+        Open,
+        Front,
+        Minimised,
+        Loading,
+    }
+
+    const APPS: [(&str, Is); 10] = [
+        ("Files", Is::Open),
+        ("Web Browser", Is::Front),
+        ("Mail", Is::Open),
+        ("Chat", Is::Open),
+        ("Music Player", Is::Minimised),
+        ("Code Editor", Is::Open),
+        ("Downloads", Is::Loading),
+        ("Photos", Is::Pinned),
+        ("Notes", Is::Minimised),
+        ("Star Courier", Is::Pinned),
+    ];
+
+    fn px(v: i32) -> i32 {
+        (v as f64 * S) as i32
+    }
+
+    fn at(l: i32, t: i32, w: i32, h: i32) -> R {
+        R { l: px(l), t: px(t), r: px(l + w), b: px(t + h) }
+    }
+
+    fn mid(r: R) -> i32 {
+        ((r.t + r.b) as f64 / 2.0 / S) as i32
+    }
+
+    /// AWM's bar on the left, two columns wide and `h` high, with these apps: drawn by its own code.
+    unsafe fn bar_with(apps: &[(&str, Is)], h: i32) -> (Bar, Shared) {
+        let exe = |n: &str| format!("C:\\Demo\\{n}\\{n}.exe");
+        let paths: Vec<String> = apps.iter().map(|a| exe(a.0)).collect();
+        let mut sh = Shared::with_pins(&paths.iter().map(|p| p.as_str()).collect::<Vec<_>>());
+        let mut icons = HashMap::new();
+        for (name, is) in apps {
+            let n = px(32);
+            let icon = pictures::hicon(name, n);
+            // (app_icon() goes by this PC's own scaling, which isn't S)
+            let mut two = Back::new(n * 2, n);
+            for row in two.px_mut().chunks_exact_mut(2 * n as usize) {
+                row[n as usize..].fill(0xffffff);
+            }
+            pictures::put_icon(&two, icon, n / 2, n / 2, n);
+            pictures::put_icon(&two, icon, n + n / 2, n / 2, n);
+            let _ = GdiFlush();
+            icons.insert(icon, AppIcon { size: n, small: None, shadow: icon_shadow(two.px(), n as usize) });
+            two.free();
+            sh.pin_icons.push(icon);
+            if *is == Is::Pinned {
+                continue;
+            }
+            let hwnd = pictures::window().0 as isize;
+            let who = Who { path: exe(name), ..Who::default() };
+            sh.entries.push(Entry { hwnd, title: name.to_string(), icon, icon_at: 0.0, minimized: *is == Is::Minimised, who, src: 0, own: false, gone: None });
+            match is {
+                Is::Front => sh.active = hwnd,
+                Is::Loading => crate::progress::pretend(hwnd, 0.6),
+                _ => {}
+            }
+        }
+        sh.tray = TRAY
+            .iter()
+            .map(|n| TrayIcon { owner: 0, uid: 0, icon: pictures::hicon(n, px(16)), tip: String::new(), exe: String::new(), path: String::new(), overflow: false, system: false })
+            .collect();
+        sh.net = Net { wifi_up: true, signal: 80, ..Net::default() };
+        sh.audio = Audio { has_out: true, vol: VOLUME, ..Audio::default() };
+        sh.media = crate::media::Snap { active: true, playing: true, can_next: true, ..Default::default() };
+        let cfg = BarCfg { mon: 0, id: 0, edge: Edge::Left, thick: 2 * 48, show: SHOW_DEFAULT };
+        let mut bar = Bar {
+            hwnd: pictures::window(),
+            rect: R { l: 0, t: 0, r: px(cfg.thick), b: px(h) },
+            cfg,
+            scale: S,
+            hover: None,
+            press: None,
+            mode: Mode::Idle,
+            tracking: false,
+            scroll: 0,
+            last_dock_ms: 0.0,
+            last_move_ms: 0.0,
+            back: None,
+            fonts: None,
+            drag: None,
+            hov: [0.0; 6],
+            logo: 0.0,
+            qs_drag: None,
+            date_w: 0,
+            qs_pos: HashMap::new(),
+            anim: HashMap::new(),
+            sel: Sel::default(),
+            geom: (0, 0, 0, 0, Edge::Left),
+            anim_t: 0.0,
+        };
+        for _ in 0..40 {
+            paint(&mut bar, &sh, 48, &mut icons); // (until everything has slid into place)
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = GdiFlush();
+        (bar, sh)
+    }
+
+    /// Two bars next to each other, each on a screen of its own with its name, and what to look at
+    /// as (which of the two, how far down, what it says).
+    unsafe fn side_by_side(file: &str, h: i32, bars: [(&Back, &str, &str); 2], notes: &[(usize, i32, String)]) {
+        let left = |p: usize| p as i32 * (PANEL + GAP);
+        let wide = |p: usize| (bars[p].0.w as f64 / S) as i32;
+        let mut svg = String::new();
+        for (p, (_, title, sub)) in bars.iter().enumerate() {
+            svg += &pictures::dusk(left(p), 0, PANEL, h);
+            let x = left(p) + wide(p) + 18;
+            svg += &format!(r##"<text x="{x}" y="36" font-size="21" font-weight="600" fill="#fff">{title}</text><text x="{x}" y="56" font-size="13.5" fill="#cfd2ee">{sub}</text>"##);
+        }
+        for (p, y, s) in notes {
+            let x = left(*p) + wide(*p);
+            svg += &format!(r##"<path d="M{} {y}h14" stroke="#fff" stroke-width="1.5" stroke-opacity=".7"/><text x="{}" y="{}" font-size="13.5" fill="#fff">{s}</text>"##, x + 4, x + 25, y + 5);
+        }
+        let w = 2 * PANEL + GAP;
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" font-family="Segoe UI">{svg}</svg>"#);
+        let mut out = Back::new(px(w), px(h));
+        let all = R { l: 0, t: 0, r: out.w, b: out.h };
+        pictures::lay(&out, &pictures::draw(&svg, out.w, out.h), out.w, (0, 0), all, 0.0);
+        for (p, b) in bars.iter().enumerate() {
+            pictures::lay(&out, &pictures::solid(b.0), b.0.w, (px(left(p)), 0), all, 0.0);
+        }
+        pictures::save(file, &out, &[0, 1].map(|p| at(left(p), 0, PANEL, h)), px(10) as f32);
+        out.free();
+    }
+
+    #[test]
+    #[ignore]
+    fn readme_picture_of_small_quick_settings() {
+        const H: i32 = 430;
+        unsafe {
+            pictures::segoe();
+            let draw = |small: &[Qs]| {
+                QS_SMALL.with(|s| *s.borrow_mut() = small.to_vec());
+                let (bar, sh) = bar_with(&APPS[..5], H);
+                let lay = layout(&bar, &sh, 48);
+                (bar, lay)
+            };
+            let ((big, a), (small, b)) = (draw(&[]), draw(&QS_DEFAULT));
+            let of = |lay: &Layout, h: Hit| mid(item_rect(lay, h).unwrap());
+            // (each row of the app list holds two)
+            let more = (b.lines_vis - a.lines_vis) * 2;
+            assert!(more > 0);
+            let tray = of(&b, Hit::Tray(0));
+            let notes = [
+                (0, of(&a, Hit::Ez), "Media, snipping, network, volume".to_string()),
+                (1, (3 * 48 + tray - 12) / 2, format!("Room for {more} more apps")),
+                (1, of(&b, Hit::Ez), "The same four in one row".to_string()),
+            ];
+            let bars = [(big.back.as_ref().unwrap(), "Normal", "quick settings"), (small.back.as_ref().unwrap(), "Small", "quick settings")];
+            side_by_side("small", H, bars, &notes);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn readme_picture_of_the_taskbars() {
+        const H: i32 = 720;
+        unsafe {
+            pictures::segoe();
+            let (bar, sh) = bar_with(&APPS, H);
+            let lay = layout(&bar, &sh, 48);
+
+            // ---- the Windows 10 one, drawn after a real one: as wide as it is on the side by default,
+            // buttons 48 high with icons of 24, the tray two wide
+            let ww = 64;
+            let win = Back::new(px(ww), px(H));
+            let cv = win.canvas();
+            cv.fill(at(0, 0, ww, H), c(16, 16, 16));
+            let logo = |v: f32| v * 16.0 * S as f32 / 88.0;
+            for pane in [
+                [(0.0, 12.4), (36.0, 7.5), (36.0, 42.0), (0.0, 42.0)],
+                [(40.0, 6.9), (88.0, 0.0), (88.0, 42.0), (40.0, 42.0)],
+                [(0.0, 46.0), (36.0, 46.0), (36.0, 80.5), (0.0, 75.6)],
+                [(40.0, 46.0), (88.0, 46.0), (88.0, 88.0), (40.0, 81.1)],
+            ] {
+                cv.poly(&pane.map(|(x, y)| (px(24) as f32 + logo(x), px(12) as f32 + logo(y))), c(255, 255, 255), 1.0);
+            }
+            let mut y = 40;
+            for (name, is) in &APPS {
+                let cell = at(0, y, ww, 48);
+                match is {
+                    Is::Front => cv.fill(cell, c(62, 62, 62)),
+                    Is::Loading => cv.fill(at(0, y, ww * 6 / 10, 48), c(18, 104, 46)),
+                    _ => {}
+                }
+                if *is != Is::Pinned {
+                    let short = if *is == Is::Front { 0 } else { 5 };
+                    cv.fill(at(0, y + short, 2, 48 - 2 * short), c(118, 185, 237));
+                }
+                pictures::put_icon(&win, pictures::hicon(name, px(24)), px(ww / 2), px(y + 24), px(24));
+                y += 48;
+            }
+            let _ = GdiFlush();
+            let foot = H - 5 - 40 - 38;
+            let tray_top = foot - 4 * 24 - 4;
+            let (tx, ty) = (|i: i32| px(ww / 2 - 12 + i % 2 * 24), |i: i32| px(tray_top + 12 + i / 2 * 24));
+            for (i, n) in TRAY.iter().enumerate() {
+                pictures::put_icon(&win, pictures::hicon(n, px(16)), tx(i as i32), ty(i as i32), px(16));
+            }
+            let _ = GdiFlush();
+            let white = c(255, 255, 255);
+            cv.wifi(tx(6) as f32, ty(6) as f32, px(14) as f32, 3, white, c(88, 88, 88), false);
+            cv.speaker(tx(7) as f32, ty(7) as f32, px(17) as f32, VOLUME, false, white);
+            let t = GetLocalTime();
+            let small = make_font(px(12), 400);
+            for (i, s) in [format!("{}:{:02}", t.wHour, t.wMinute), format!("{:02}/{:02}/{}", t.wDay, t.wMonth, t.wYear)].iter().enumerate() {
+                text(win.dc, small, s, at(0, foot + 3 + i as i32 * 16, ww, 16), white, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            let _ = GdiFlush();
+            // (the notifications button, and the strip that shows the desktop)
+            let (l, tp) = (px(ww / 2) as f32, px(H - 5 - 20) as f32);
+            let k = S as f32;
+            let note = [(-7.5, -6.5), (7.5, -6.5), (7.5, 4.5), (2.5, 4.5), (-1.5, 8.0), (-1.5, 4.5), (-7.5, 4.5), (-7.5, -6.5)].map(|(x, y)| (l + x * k, tp + y * k));
+            for w in note.windows(2) {
+                cv.line(w[0].0, w[0].1, w[1].0, w[1].1, 1.2 * k, white, 1.0);
+            }
+            cv.fill(R { b: px(H - 5) + 1, ..at(0, H - 5, ww, 1) }, c(70, 70, 70));
+
+            // ---- side by side, with what to look at
+            let row = |n: usize| mid(lay.items[n].0);
+            let of = |want: Hit| item_rect(&lay, want).map(mid).unwrap();
+            let loading = sh.entries.iter().find(|e| e.title == "Downloads").unwrap().hwnd;
+            let notes = [
+                (0, 40 + 48 + 24, "One column of small icons"),
+                (0, tray_top + 48, "Network and volume among the rest"),
+                (0, foot + 19, "A small clock"),
+                (1, row(3) + 24, "Two columns, bigger icons"),
+                (1, of(Hit::Win(loading)) + 19, "Downloads fill up under the icon"),
+                (1, (row(10) + 24 + of(Hit::Tray(0)) - 12) / 2, "Room for more apps"),
+                (1, of(Hit::Tray(0)) + 12, "Tray icons"),
+                (1, of(Hit::MediaPlay), "Pause and skip your music"),
+                (1, of(Hit::Ez), "Snip and edit images"),
+                (1, of(Hit::Wifi), "Network and volume"),
+                (1, mid(lay.clock), "A big clock"),
+            ]
+            .map(|(p, y, s)| (p, y, s.to_string()));
+            let bars = [(&win, "Windows 10", "as wide as it is by default"), (bar.back.as_ref().unwrap(), "AWM", "two columns wide")];
+            side_by_side("taskbar", H, bars, &notes);
+        }
+    }
 }

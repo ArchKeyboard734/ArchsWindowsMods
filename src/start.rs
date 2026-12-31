@@ -1,7 +1,7 @@
 //! The Start popup: a search box over every installed app, plus settings, lock, sign out and
 //! power options. It replaces the built-in Start menu when the Start button on the bar is clicked.
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
 use std::os::windows::process::CommandExt;
@@ -38,12 +38,13 @@ const RED: Col = c(255, 128, 128);
 // ============================================================================
 //  The app list: Start Menu shortcuts, Store apps, desktop shortcuts, Steam and Epic games
 // ============================================================================
-#[derive(Clone)]
+#[derive(Clone, Default)]
 enum Ico {
     /// anything the shell can give an icon for: a path, or `shell:AppsFolder\<AppID>`
     Shell(String),
     /// an image file (Steam keeps a small icon per game in its library cache)
     Jpg(String),
+    #[default]
     None,
 }
 
@@ -57,7 +58,17 @@ impl Ico {
     }
 }
 
-#[derive(Clone)]
+/// What an entry is (what the Programs and Games filters go by).
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum Kind {
+    #[default]
+    Program,
+    Game,
+    /// a web page or a document: installers leave shortcuts to those too
+    Link,
+}
+
+#[derive(Clone, Default)]
 struct App {
     name: String,
     lname: String,
@@ -67,6 +78,15 @@ struct App {
     icon: Ico,
     /// where it comes from ("Steam", "Epic"), shown dimmed at the right of the row
     tag: &'static str,
+    kind: Kind,
+    /// a shortcut file: when it was last changed
+    stamp: u64,
+    /// the address a .url or a game opens, lower case
+    url: String,
+    /// the program it starts (see `plain_path`), if no other entry is a better match for that one
+    exe: String,
+    /// a game: the folder it is installed in (see `plain_path`)
+    dir: String,
 }
 
 static APPS: Mutex<Vec<App>> = Mutex::new(Vec::new());
@@ -79,12 +99,27 @@ pub(crate) fn name_of(target: &str) -> Option<String> {
     APPS.lock().ok()?.iter().find(|a| a.target.eq_ignore_ascii_case(target)).map(|a| a.name.clone())
 }
 
-fn add_app(list: &mut Vec<App>, name: String, target: String, store: bool, icon: Ico, tag: &'static str) {
-    let lname = name.to_lowercase();
-    if name.is_empty() || lname.contains("uninstall") || list.iter().any(|a| a.lname == lname) {
+/// Adds `app`, unless it is in the list already. A program takes the place of a web page or
+/// document with the same name.
+fn add_app(list: &mut Vec<App>, mut app: App) {
+    app.lname = app.name.to_lowercase();
+    if app.name.is_empty() || app.lname.contains("uninstall") {
         return;
     }
-    list.push(App { name, lname, target, store, icon, tag });
+    // (a game's shortcut can have another name than the game: a file name can't have a ":")
+    let same = |a: &App| a.lname == app.lname || (app.kind == Kind::Game && !app.url.is_empty() && a.url == app.url);
+    match list.iter_mut().find(|a| same(a)) {
+        None => list.push(app),
+        Some(old) if old.kind == Kind::Link && app.kind != Kind::Link => *old = app,
+        Some(old) if !app.url.is_empty() && old.url == app.url && old.dir.is_empty() => {
+            old.dir = app.dir;
+            // Epic's shortcuts often point to an icon that is gone
+            if app.tag == "Epic" && app.icon.key().is_some() {
+                old.icon = app.icon;
+            }
+        }
+        Some(_) => {}
+    }
 }
 
 fn scan_dir(dir: &Path, list: &mut Vec<App>, depth: u32) {
@@ -95,13 +130,215 @@ fn scan_dir(dir: &Path, list: &mut Vec<App>, depth: u32) {
             if depth < 4 {
                 scan_dir(&p, list, depth + 1);
             }
-        } else if p.extension().map(|x| x.eq_ignore_ascii_case("lnk") || x.eq_ignore_ascii_case("url")).unwrap_or(false) {
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                let path = p.to_string_lossy().to_string();
-                add_app(list, stem.to_string(), path.clone(), false, Ico::Shell(path), "");
+            continue;
+        }
+        let is = |ext: &str| p.extension().is_some_and(|x| x.eq_ignore_ascii_case(ext));
+        if !is("lnk") && !is("url") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+        let path = p.to_string_lossy().to_string();
+        let changed = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        let mut app = App { name: stem.to_string(), icon: Ico::Shell(path.clone()), stamp: changed.map(|d| d.as_nanos() as u64).unwrap_or(0), target: path, ..App::default() };
+        if is("url") {
+            // what is in a .lnk takes longer to find out: see read_shortcuts
+            if shortcut_info(&app).is_none() {
+                keep_info(&app, url_info(&read_text(&p).unwrap_or_default()));
             }
         }
+        apply_info(&mut app);
+        add_app(list, app);
     }
+}
+
+// ----------------------------------------------------------------------------
+//  What a shortcut opens: tells games, programs and web pages apart, and which running
+//  program belongs to which entry
+// ----------------------------------------------------------------------------
+/// What is known about a shortcut file.
+#[derive(Clone, Default)]
+struct Info {
+    stamp: u64,
+    kind: Kind,
+    tag: &'static str,
+    url: String,
+    exe: String,
+    args: bool,
+}
+
+/// By path. Kept, so that a shortcut is read only once (and again when it changed).
+static INFO: Mutex<BTreeMap<String, Info>> = Mutex::new(BTreeMap::new());
+
+fn shortcut_info(app: &App) -> Option<Info> {
+    INFO.lock().ok()?.get(&app.target).filter(|i| i.stamp == app.stamp).cloned()
+}
+
+fn keep_info(app: &App, info: Info) {
+    if let Ok(mut g) = INFO.lock() {
+        g.insert(app.target.clone(), Info { stamp: app.stamp, ..info });
+    }
+}
+
+fn apply_info(app: &mut App) -> bool {
+    let Some(i) = shortcut_info(app) else { return false };
+    (app.kind, app.tag, app.url, app.exe) = (i.kind, i.tag, i.url, i.exe);
+    i.args
+}
+
+/// Steam also sells programs. There is nothing in its files that says so: these are well known.
+fn steam_kind(id: &str) -> Kind {
+    // Wallpaper Engine, Blender, OBS Studio, Lossless Scaling, Soundpad, Krita, Aseprite, 3DMark
+    let programs = ["431960", "365670", "1905180", "993090", "629520", "280680", "431730", "223850"];
+    if programs.contains(&id) { Kind::Program } else { Kind::Game }
+}
+
+fn url_info(text: &str) -> Info {
+    let url = text.lines().find_map(|l| l.trim().strip_prefix("URL=")).unwrap_or("").trim().to_lowercase();
+    let (kind, tag) = if let Some(id) = url.strip_prefix("steam://rungameid/") {
+        (steam_kind(id), "Steam")
+    } else if url.starts_with("com.epicgames.launcher://apps/") {
+        (Kind::Game, "Epic")
+    } else if ["uplay://launch/", "curseforge://launch-game", "goggalaxy://", "origin2://game/", "battlenet://"].iter().any(|p| url.starts_with(p)) {
+        (Kind::Game, "")
+    } else if url.starts_with("http:") || url.starts_with("https:") {
+        (Kind::Link, "Web")
+    } else {
+        (Kind::Program, "")
+    };
+    Info { kind, tag, url, ..Info::default() }
+}
+
+/// A path to compare with others: lower case, and without the folder some apps have for each
+/// version ("Discord\\app-1.0.9\\Discord.exe").
+fn plain_path(p: &str) -> String {
+    let version = |c: &str| {
+        let c = c.strip_prefix("app-").unwrap_or(c);
+        c.contains('.') && c.starts_with(|x: char| x.is_ascii_digit()) && c.chars().all(|x| x.is_ascii_digit() || matches!(x, '.' | '-' | '_'))
+    };
+    p.to_lowercase().split(['\\', '/']).filter(|c| !version(c)).collect::<Vec<_>>().join("\\")
+}
+
+/// "regedit" for "C:\\Windows\\regedit.exe"
+fn exe_stem(path: &str) -> &str {
+    let file = path.rsplit('\\').next().unwrap_or(path);
+    file.rsplit_once('.').map_or(file, |x| x.0)
+}
+
+fn lnk_info(link: &str, target: &str, args: &str, windows_games: &HashSet<String>) -> Info {
+    let (mut target, args) = (target.to_lowercase(), args.trim().to_lowercase());
+    if target.is_empty() {
+        // Explorer's own shortcut has no file in it
+        let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+        let exe = if link.to_lowercase().ends_with("\\file explorer.lnk") { plain_path(&format!("{root}\\explorer.exe")) } else { String::new() };
+        return Info { exe, ..Info::default() };
+    }
+    let documents = [".url", ".txt", ".html", ".htm", ".chm", ".pdf", ".rtf", ".md"];
+    if documents.iter().any(|x| target.ends_with(x)) {
+        return Info { kind: Kind::Link, ..Info::default() };
+    }
+    // an updater that starts the app: "Update.exe --processStart Discord.exe"
+    if let (Some(dir), Some(app)) = (target.strip_suffix("\\update.exe"), args.strip_prefix("--processstart ")) {
+        target = format!("{dir}\\{}", app.split(" --").next().unwrap_or(app).trim_matches([' ', '"']));
+    }
+    let kind = if is_game(&target, &args, windows_games) { Kind::Game } else { Kind::Program };
+    // an installer's shortcut only tells where its icon is
+    let exe = if target.contains("\\windows\\installer\\") { String::new() } else { plain_path(&target) };
+    Info { kind, exe, args: !args.is_empty(), ..Info::default() }
+}
+
+fn is_game(exe: &str, args: &str, windows_games: &HashSet<String>) -> bool {
+    let folders = ["\\steamapps\\common\\", "\\xboxgames\\", "\\gog games\\", "\\gog galaxy\\games\\", "\\ubisoft game launcher\\games\\", "\\ea games\\", "\\origin games\\"];
+    if folders.iter().any(|f| exe.contains(f)) || (exe.contains("\\epic games\\") && !exe.contains("\\launcher\\")) {
+        return true;
+    }
+    // a game launcher told which game to start
+    if ["-applaunch ", "steam://rungameid/", "--launch-product="].iter().any(|a| args.contains(a)) {
+        return true;
+    }
+    // Java runs all kinds of things, and these have a game's files next to them, or are in Windows' list
+    let programs = ["java", "javaw", "steam", "ubisoftconnect", "upc", "epicgameslauncher", "galaxyclient", "eadesktop", "ealauncher", "origin", "riotclientservices", "battle.net", "battle.net launcher", "robloxstudiobeta"];
+    if programs.contains(&exe_stem(exe)) {
+        return false;
+    }
+    let dir = Path::new(exe).parent();
+    windows_games.contains(exe) || ["steam_api64.dll", "steam_api.dll", "unityplayer.dll"].iter().any(|f| dir.is_some_and(|d| d.join(f).is_file()))
+}
+
+/// The programs Windows itself takes for games (its Game Bar and Game Mode go by this list).
+fn windows_games() -> HashSet<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::System::Registry::*;
+    let mut out = HashSet::new();
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, w!("System\\GameConfigStore\\Children"), Some(0), KEY_READ, &mut key) != ERROR_SUCCESS {
+            return out;
+        }
+        for i in 0..5000u32 {
+            let mut name = [0u16; 256];
+            let mut nl = name.len() as u32;
+            if RegEnumKeyExW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut nl, None, None, None, None) != ERROR_SUCCESS {
+                break;
+            }
+            let mut buf = [0u16; 1024];
+            let mut len = (buf.len() * 2) as u32;
+            if RegGetValueW(key, PCWSTR(name.as_ptr()), w!("MatchedExeFullPath"), RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as *mut c_void), Some(&mut len)) == ERROR_SUCCESS {
+                let end = buf.iter().position(|c| *c == 0).unwrap_or(buf.len());
+                out.insert(String::from_utf16_lossy(&buf[..end]).to_lowercase());
+            }
+        }
+        let _ = RegCloseKey(key);
+    }
+    out
+}
+
+/// Fills in what is known about every shortcut, and sorts the list. A program several entries
+/// start ("Command Prompt" and "Node.js command prompt") belongs to the ones that only start it.
+fn settle(list: &mut [App]) {
+    let args: Vec<bool> = list.iter_mut().map(|a| if a.stamp != 0 { apply_info(a) } else { false }).collect();
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for a in list.iter().filter(|a| !a.exe.is_empty()) {
+        *count.entry(a.exe.clone()).or_default() += 1;
+    }
+    for (a, args) in list.iter_mut().zip(args) {
+        if args && count.get(&a.exe).is_some_and(|n| *n > 1) {
+            a.exe.clear();
+        }
+    }
+    list.sort_by(|a, b| a.lname.cmp(&b.lname));
+}
+
+/// Looks into the .lnk shortcuts that are new (on a thread of its own: Windows can take a while
+/// for one), then updates the list.
+fn read_shortcuts() {
+    static RUN: AtomicBool = AtomicBool::new(false);
+    if RUN.swap(true, Ordering::SeqCst) {
+        return; // it goes on until there are no more
+    }
+    std::thread::spawn(|| {
+        let com = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let mut games = None;
+        loop {
+            let links: Vec<App> = APPS.lock().map(|g| g.iter().filter(|a| a.stamp != 0).cloned().collect()).unwrap_or_default();
+            let todo: Vec<App> = links.into_iter().filter(|a| shortcut_info(a).is_none()).collect();
+            if todo.is_empty() {
+                break;
+            }
+            let games = games.get_or_insert_with(windows_games);
+            for a in &todo {
+                let (target, args) = lnk_target_args(&a.target).unwrap_or_default();
+                keep_info(a, lnk_info(&a.target, &target, &args, games));
+            }
+            if let Ok(mut g) = APPS.lock() {
+                settle(&mut g);
+                APPS_VER.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        if com {
+            unsafe { CoUninitialize() };
+        }
+        RUN.store(false, Ordering::SeqCst);
+    });
 }
 
 fn read_text(p: &Path) -> Option<String> {
@@ -174,11 +411,12 @@ fn scan_steam(list: &mut Vec<App>) {
                 continue;
             }
             let Some(t) = read_text(&e.path()) else { continue };
-            let (mut id, mut name, mut flags) = (String::new(), String::new(), 0u32);
+            let (mut id, mut name, mut dir, mut flags) = (String::new(), String::new(), String::new(), 0u32);
             for line in t.lines() {
                 match vdf_pair(line) {
                     Some(("appid", v)) => id = v.to_string(),
                     Some(("name", v)) => name = v.to_string(),
+                    Some(("installdir", v)) => dir = v.to_string(),
                     Some(("StateFlags", v)) => flags = v.parse().unwrap_or(0),
                     _ => {}
                 }
@@ -200,7 +438,9 @@ fn scan_steam(list: &mut Vec<App>) {
                 })
                 .map(|p| Ico::Jpg(p.to_string_lossy().to_string()))
                 .unwrap_or_else(|| Ico::Shell(steam_exe.clone()));
-            add_app(list, name, format!("steam://rungameid/{id}"), false, icon, "Steam");
+            let dir = if dir.is_empty() { dir } else { plain_path(&lib.join("steamapps\\common").join(dir).to_string_lossy()) };
+            let url = format!("steam://rungameid/{id}");
+            add_app(list, App { name, target: url.clone(), url, icon, tag: "Steam", kind: steam_kind(&id), dir, ..App::default() });
         }
     }
 }
@@ -242,9 +482,13 @@ fn scan_epic(list: &mut Vec<App>) {
                 else {
                     continue;
                 };
-                if json_str(&t, "MainGameAppName").map(|m| m != app).unwrap_or(false) {
+                if json_str(&t, "MainGameAppName").is_some_and(|m| !m.is_empty() && m != app) {
                     continue; // DLC
                 }
+                // (Unreal Engine is in there too)
+                let sorts = t.split_once("\"AppCategories\"").and_then(|x| x.1.split_once(']')).map(|x| x.0);
+                let kind = if sorts.is_none_or(|s| s.contains("\"games\"")) { Kind::Game } else { Kind::Program };
+                let dir = json_str(&t, "InstallLocation").map(|d| plain_path(&d)).unwrap_or_default();
                 let icon = match (json_str(&t, "InstallLocation"), json_str(&t, "LaunchExecutable")) {
                     (Some(dir), Some(exe)) => {
                         let p = Path::new(&dir).join(exe.replace('/', "\\"));
@@ -256,7 +500,8 @@ fn scan_epic(list: &mut Vec<App>) {
                     }
                     _ => Ico::None,
                 };
-                add_app(list, name, format!("com.epicgames.launcher://apps/{ns}%3A{item}%3A{app}?action=launch&silent=true"), false, icon, "Epic");
+                let target = format!("com.epicgames.launcher://apps/{ns}%3A{item}%3A{app}?action=launch&silent=true");
+                add_app(list, App { name, url: target.to_lowercase(), target, icon, tag: "Epic", kind, dir, ..App::default() });
             }
         }
     }
@@ -285,15 +530,16 @@ fn rescan_local() {
     let mut fresh = scan_local();
     if let Ok(mut g) = APPS.lock() {
         for a in g.iter().filter(|a| a.store) {
-            add_app(&mut fresh, a.name.clone(), a.target.clone(), true, a.icon.clone(), "");
+            add_app(&mut fresh, a.clone());
         }
-        fresh.sort_by(|a, b| a.lname.cmp(&b.lname));
+        settle(&mut fresh);
         *g = fresh;
         APPS_VER.fetch_add(1, Ordering::SeqCst);
     }
     if let Ok(mut t) = LAST_SCAN.lock() {
         *t = now_ms();
     }
+    read_shortcuts();
     spawn_icons();
 }
 
@@ -304,19 +550,19 @@ pub fn preload() {
     std::thread::spawn(|| {
         let found = store_apps();
         if let Ok(mut g) = APPS.lock() {
-            for (name, id) in found {
+            for (name, id, kind) in found {
                 let target = format!("shell:AppsFolder\\{id}");
-                add_app(&mut g, name, target.clone(), true, Ico::Shell(target), "");
+                add_app(&mut g, App { name, target: target.clone(), store: true, icon: Ico::Shell(target), kind, ..App::default() });
             }
-            g.sort_by(|a, b| a.lname.cmp(&b.lname));
+            settle(&mut g);
             APPS_VER.fetch_add(1, Ordering::SeqCst);
         }
         spawn_icons();
     });
 }
 
-/// (name, AppID) of every Store app, from the shell's Apps folder.
-fn store_apps() -> Vec<(String, String)> {
+/// (name, AppID, kind) of every Store app, from the shell's Apps folder.
+fn store_apps() -> Vec<(String, String, Kind)> {
     let mut found = Vec::new();
     unsafe {
         let com = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
@@ -340,7 +586,10 @@ fn store_apps() -> Vec<(String, String)> {
                 let (Some(name), Some(id)) = (text(&item, SIGDN_NORMALDISPLAY), text(&item, SIGDN_PARENTRELATIVEPARSING)) else { continue };
                 // a "!" marks a packaged (Store) app; the rest have shortcut files
                 if id.contains('!') {
-                    found.push((name, id));
+                    // a game from the Store or Game Pass comes with this file
+                    let family = id.split('!').next().unwrap_or("");
+                    let game = crate::launcher::package_roots(family).iter().any(|r| r.join("MicrosoftGame.config").is_file());
+                    found.push((name, id, if game { Kind::Game } else { Kind::Program }));
                 }
             }
         }
@@ -351,99 +600,105 @@ fn store_apps() -> Vec<(String, String)> {
     found
 }
 
-/// The apps that match `q`, best matches first. Copies, not places in the app list: that list is
-/// read again in the background, and a place in it would then be another app.
-fn search(q: &str) -> Vec<App> {
-    let Ok(apps) = APPS.lock() else { return Vec::new() };
-    let q = q.trim().to_lowercase();
-    if q.is_empty() {
-        return apps.clone();
-    }
-    let spaced = format!(" {q}");
-    let first = q.chars().next().unwrap_or(' ');
-    let qlen = q.chars().count();
-    let qc: Vec<char> = q.chars().collect();
-    let allow = typo_allowance(qlen);
-    let mut hits: Vec<(u8, usize)> = Vec::new();
-    for (i, a) in apps.iter().enumerate() {
-        let score = if a.lname.starts_with(&q) {
-            0
-        } else if a.lname.contains(&spaced) {
-            1
-        } else if a.lname.contains(&q) {
-            2
-        } else if qlen >= 3 && !a.tag.is_empty() && a.tag.to_lowercase().starts_with(&q) {
-            3 // "steam" lists every Steam game
-        } else if qlen >= 2 && a.lname.split_whitespace().any(|wd| wd.starts_with(first)) && {
-            // letters in order, starting at a word ("vsc" finds "Visual Studio Code")
-            let mut it = a.lname.chars();
-            q.chars().all(|ch| it.any(|x| x == ch))
-        } {
-            4
-        } else if let Some(d) = typo_match(&qc, &a.lname, allow) {
-            5 + d as u8 // a slip or two ("spotofy", "sptoify", "chrme"): after every exact match, fewest slips first
-        } else {
-            continue;
-        };
-        hits.push((score, i));
-    }
-    hits.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| apps[a.1].lname.cmp(&apps[b.1].lname)));
-    hits.into_iter().map(|(_, i)| apps[i].clone()).collect()
+/// What the list shows. The apps are copies, not places in the app list: that list is read again
+/// in the background, and a place in it would then be another app.
+#[derive(Default)]
+struct Found {
+    apps: Vec<App>,
+    /// this many at the top are the recently used ones, put before the whole list
+    recent: usize,
+    /// how many there are in All, Programs and Games
+    counts: [usize; 3],
 }
 
-/// How many typing slips a query of `n` letters may have and still find an app (short queries
-/// none: almost everything would match).
-fn typo_allowance(n: usize) -> usize {
-    match n {
-        0..=3 => 0,
-        4..=6 => 1,
-        7..=10 => 2,
-        _ => 3,
+const FILTERS: [&str; 3] = ["All", "Programs", "Games"];
+
+fn search(q: &str, only: u8, cols: usize) -> Found {
+    let known = crate::usage::known();
+    APPS.lock().map(|apps| find(&apps, q, only, cols, &known)).unwrap_or_default()
+}
+
+fn kind_of(a: &App, known: &crate::usage::Known) -> Kind {
+    match known.games.get(&a.lname) {
+        Some(true) => Kind::Game,
+        Some(false) => Kind::Program,
+        None => a.kind,
     }
 }
 
-/// The fewest slips (a letter missing, extra or wrong, or two neighbours swapped) between the
-/// query and the start of the name or of one of its words, if within `allow`.
-fn typo_match(q: &[char], name: &str, allow: usize) -> Option<usize> {
-    if allow == 0 {
-        return None;
-    }
-    let t: Vec<char> = name.chars().collect();
-    let mut best = usize::MAX;
-    for st in 0..t.len() {
-        if st > 0 && !matches!(t[st - 1], ' ' | '-' | '_' | '(' | '.' | ':') {
-            continue;
-        }
-        let end = (st + q.len() + allow).min(t.len());
-        best = best.min(prefix_dist(q, &t[st..end]));
-        if best == 1 {
-            break; // can't do better without being an exact match, which is caught earlier
-        }
-    }
-    (best <= allow).then_some(best)
-}
-
-/// Edit distance (with swaps of neighbouring letters) from `q` to the closest start of `t`.
-fn prefix_dist(q: &[char], t: &[char]) -> usize {
-    let m = t.len();
-    let mut pp = vec![0usize; m + 1]; // row i-2
-    let mut p: Vec<usize> = (0..=m).collect(); // row i-1
-    let mut c = vec![0usize; m + 1]; // row i
-    for i in 1..=q.len() {
-        c[0] = i;
-        for j in 1..=m {
-            let cost = usize::from(q[i - 1] != t[j - 1]);
-            let mut v = (p[j] + 1).min(c[j - 1] + 1).min(p[j - 1] + cost);
-            if i > 1 && j > 1 && q[i - 1] == t[j - 2] && q[i - 2] == t[j - 1] {
-                v = v.min(pp[j - 2] + 1);
+/// The apps that fit `q`, best first; of those that fit equally well, the one that was used most
+/// lately. With nothing typed: all of them by name, after a few that were used most lately.
+/// `only`: 0 = everything, 1 = programs, 2 = games. `cols`: how many fit next to each other.
+fn find(apps: &[App], q: &str, only: u8, cols: usize, known: &crate::usage::Known) -> Found {
+    let q = q.trim();
+    let used = |a: &App| known.scores.get(&a.lname).copied().unwrap_or(0.0);
+    let mut counts = [0; 3];
+    let mut hits: Vec<(crate::finder::Fit, f64, App)> = Vec::new();
+    for a in apps {
+        let kind = kind_of(a, known);
+        let mut fit = crate::finder::Fit { group: 0, tier: 0 };
+        if !q.is_empty() {
+            let named = crate::finder::Named { name: &a.name, lower: &a.lname, stem: exe_stem(&a.exe), tag: a.tag };
+            let Some(f) = crate::finder::fits(q, &named) else { continue };
+            fit = f;
+            if kind == Kind::Link {
+                fit.group += 2; // a program's web page is rarely what is looked for
             }
-            c[j] = v;
         }
-        std::mem::swap(&mut pp, &mut p);
-        std::mem::swap(&mut p, &mut c);
+        counts[0] += 1;
+        let own = match kind {
+            Kind::Program => 1,
+            Kind::Game => 2,
+            Kind::Link => 0,
+        };
+        if own > 0 {
+            counts[own] += 1;
+        }
+        if only == 0 || own == only as usize {
+            hits.push((fit, used(a), App { kind, ..a.clone() }));
+        }
     }
-    // p is the last row: the distance from q to each start t[..j]; the closest one counts
-    p.into_iter().min().unwrap_or(usize::MAX)
+    if q.is_empty() {
+        let mut all: Vec<App> = hits.iter().map(|h| h.2.clone()).collect();
+        let mut top: Vec<_> = hits.into_iter().filter(|h| h.1 > 0.0).collect();
+        top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.2.lname.cmp(&b.2.lname)));
+        // whole rows of them, and only above a list that is too long to see at a glance
+        let cols = cols.max(1);
+        let room = (4usize.div_ceil(cols) * cols).max(cols);
+        let n = if all.len() > room * 3 { top.len().min(room) / cols * cols } else { 0 };
+        let mut list: Vec<App> = top.into_iter().take(n).map(|h| h.2).collect();
+        list.append(&mut all);
+        return Found { apps: list, recent: n, counts };
+    }
+    hits.sort_by(|a, b| {
+        (a.0.group.cmp(&b.0.group)).then(b.1.total_cmp(&a.1)).then(a.0.tier.cmp(&b.0.tier)).then_with(|| a.2.lname.cmp(&b.2.lname))
+    });
+    Found { apps: hits.into_iter().map(|h| h.2).collect(), recent: 0, counts }
+}
+
+/// The window in front is of the program (or `shell:AppsFolder\\<id>`) `target`, and has been for a
+/// moment: the entry in the list that starts it counts as used.
+pub(crate) fn in_front(target: &str) {
+    let Ok(apps) = APPS.lock() else { return };
+    let name = entry_of(&apps, target).map(|a| a.lname.clone());
+    drop(apps);
+    if let Some(n) = name {
+        crate::usage::used(&n);
+    }
+}
+
+fn entry_of<'a>(apps: &'a [App], target: &str) -> Option<&'a App> {
+    if target.to_lowercase().starts_with("shell:") {
+        return apps.iter().find(|a| a.target.eq_ignore_ascii_case(target));
+    }
+    let path = plain_path(target);
+    let inside = |dir: &str| !dir.is_empty() && path.strip_prefix(dir).is_some_and(|r| r.starts_with('\\'));
+    let stem = crate::finder::fold(exe_stem(&path));
+    apps.iter()
+        .find(|a| !a.exe.is_empty() && a.exe == path)
+        .or_else(|| apps.iter().find(|a| inside(&a.dir)))
+        // an installer's shortcut doesn't tell what it starts: then by its name
+        .or_else(|| apps.iter().find(|a| a.exe.is_empty() && a.stamp != 0 && a.kind != Kind::Link && !stem.is_empty() && crate::finder::fold(&a.name) == stem))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -740,6 +995,7 @@ enum A {
     Sleep,
     Hibernate,
     View(u8), // list layout: 0 list, 1 two columns, 2 icons
+    Only(u8), // which apps to show: a place in FILTERS
     Restart,
     Shutdown,
     Search,
@@ -758,6 +1014,9 @@ struct St {
     redo: Vec<(String, usize)>,
     typing: bool, // the last edit was typing (a run of typed letters undoes as one step)
     results: Vec<App>,
+    recent: usize,      // see Found
+    counts: [usize; 3], // see Found
+    only: u8,           // a place in FILTERS; back to All each time Start opens
     apps_ver: usize, // the app list `results` was made from (see APPS_VER)
     sel: usize,
     first: usize,
@@ -831,7 +1090,8 @@ pub fn enable_hibernation() {
             return;
         }
         crate::util::log("start: asking Windows to turn hibernation on");
-        ShellExecuteW(None, w!("runas"), w!("powercfg.exe"), w!("/hibernate on"), PCWSTR::null(), SW_HIDE);
+        let exe = wide(&crate::open::system("powercfg.exe"));
+        ShellExecuteW(None, w!("runas"), PCWSTR(exe.as_ptr()), w!("/hibernate on"), PCWSTR::null(), SW_HIDE);
     }
     HIB_OK.with(|c| c.set((-1e9, false))); // look again soon
 }
@@ -966,6 +1226,10 @@ pub unsafe fn open(anchor: R, edge: Edge, scale: f64) {
         return;
     };
     let px = |v: f64| (v * scale).round() as i32;
+    let view = crate::config::load().start_view.clamp(0, 2) as u8;
+    let cols = list_cols(view, w, scale);
+    let apps_ver = APPS_VER.load(Ordering::SeqCst);
+    let found = search("", 0, cols);
     let st = St {
         hwnd,
         scale,
@@ -978,16 +1242,19 @@ pub unsafe fn open(anchor: R, edge: Edge, scale: f64) {
         undo: Vec::new(),
         redo: Vec::new(),
         typing: false,
-        apps_ver: APPS_VER.load(Ordering::SeqCst),
-        results: search(""),
+        apps_ver,
+        results: found.apps,
+        recent: found.recent,
+        counts: found.counts,
+        only: 0,
         sel: 0,
         first: 0,
         rows_vis: 8,
         rects: Vec::new(),
         hover: None,
         cur: None,
-        view: crate::config::load().start_view.clamp(0, 2) as u8,
-        cols: 1,
+        view,
+        cols,
         help: None,
         ctx_menu: false,
         armed: None,
@@ -1059,7 +1326,7 @@ unsafe fn paint(p: &mut St, hdc: HDC) {
     let scroll = (caret_x - (tbox.w() - d(4.0))).max(0);
     let (ct, cb) = (sb.t + d(11.0), sb.b - d(11.0));
     if p.query.is_empty() {
-        text(dc, p.f_med, "Search apps", tbox, DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        text(dc, p.f_med, ["Search apps", "Search programs", "Search games"][p.only as usize % 3], tbox, DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     } else {
         if sa != sbn {
             let (x0, x1) = ((tx + wto(sa) - scroll).max(tx), (tx + wto(sbn) - scroll).min(tbox.r));
@@ -1161,11 +1428,23 @@ unsafe fn paint(p: &mut St, hdc: HDC) {
         }
     }
 
-    // header: "All apps" and the three view toggles on the right ------------------------
+    // header: what is shown, and the three view toggles on the right ------------------------
     let list_top = sb.b + d(32.0);
     let list_bot = bar_top - chips_h - d(4.0);
     let head = R { l: pad, t: sb.b + d(6.0), r: p.w - pad, b: list_top - d(4.0) };
-    text(dc, p.f_small, if p.query.trim().is_empty() { "All apps" } else { "Results" }, R { l: head.l + d(4.0), ..head }, DIM, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    let mut l = head.l;
+    for (i, name) in FILTERS.iter().enumerate() {
+        // while searching: how many of each there are
+        let label = if p.query.trim().is_empty() { name.to_string() } else { format!("{name} {}", p.counts[i]) };
+        let r = R { l, r: l + text_width(dc, p.f_small, &label) + d(16.0), ..head };
+        let on = p.only as usize == i;
+        if on {
+            cv.rrect(r, d(5.0) as f32, CARD, 1.0);
+        }
+        text(dc, p.f_small, &label, r, if on { TEXT } else { DIM }, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        p.rects.push((r, A::Only(i as u8)));
+        l = r.r + d(2.0);
+    }
     let tw = d(28.0);
     for i in 0..3u8 {
         let l = head.r - (3 - i as i32) * tw - (2 - i as i32) * d(2.0);
@@ -1204,7 +1483,7 @@ unsafe fn paint(p: &mut St, hdc: HDC) {
 
     // results: a list, two columns, or a grid of icons ------------------------------------
     // icon grid: 32px icons with 5px around each, as many per row as fit (8 at 100%)
-    let cols = if p.view == 2 { ((p.w - pad * 2) / d(42.0)).max(1) as usize } else { view_cols(p.view) };
+    let cols = list_cols(p.view, p.w, p.scale);
     let row_h = if p.view == 2 { (p.w - pad * 2) / cols as i32 } else { d(30.0) };
     let rows = (((list_bot - list_top) / row_h).max(1)) as usize;
     p.cols = cols;
@@ -1224,7 +1503,12 @@ unsafe fn paint(p: &mut St, hdc: HDC) {
     p.first = (p.first / cols * cols).min(max_first(p));
     p.seen = PIX_VER.load(Ordering::SeqCst);
     if p.results.is_empty() {
-        text(dc, p.f_med, "No apps found", R { l: pad, t: list_top, r: p.w - pad, b: list_top + d(40.0) }, DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        let line = R { l: pad, t: list_top, r: p.w - pad, b: list_top + d(40.0) };
+        text(dc, p.f_med, ["No apps found", "No programs found", "No games found"][p.only as usize % 3], line, DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if p.only != 0 && p.counts[0] > 0 {
+            let more = format!("Press Enter to see {} in All", p.counts[0]);
+            text(dc, p.f_small, &more, R { t: line.b - d(8.0), b: line.b + d(16.0), ..line }, DIM, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
     }
     {
         let cw = (p.w - pad * 2) / cols as i32;
@@ -1244,15 +1528,21 @@ unsafe fn paint(p: &mut St, hdc: HDC) {
             }
             if p.view < 2 {
                 let mut name_r = cell.r - d(8.0);
-                if p.view == 0 && !app.tag.is_empty() {
-                    let tw = text_width(dc, p.f_small, app.tag);
-                    text(dc, p.f_small, app.tag, R { l: name_r - tw, t: cell.t, r: name_r, b: cell.b }, DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+                let tag = if pos < p.recent { "Recent" } else { app.tag };
+                if p.view == 0 && !tag.is_empty() {
+                    let tw = text_width(dc, p.f_small, tag);
+                    text(dc, p.f_small, tag, R { l: name_r - tw, t: cell.t, r: name_r, b: cell.b }, DIM, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
                     name_r -= tw + d(10.0);
                 }
                 let font = p.f_name;
                 text(dc, font, &app.name, R { l: cell.l + d(5.0) + isz + d(9.0), t: cell.t, r: name_r, b: cell.b }, TEXT, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             }
             p.rects.push((cell, A::App(pos)));
+        }
+        // a line between the recently used apps and the whole list
+        if p.recent > p.first && p.recent < p.first + p.rows_vis {
+            let y = list_top + ((p.recent - p.first) / cols) as i32 * row_h;
+            cv.fill(R { l: pad + d(5.0), t: y, r: p.w - pad - d(5.0), b: y + 1 }, BORDER);
         }
     }
     if p.rehover {
@@ -1339,11 +1629,12 @@ unsafe fn paint(p: &mut St, hdc: HDC) {
 // ============================================================================
 //  Actions
 // ============================================================================
-fn run_hidden(exe: &str, args: &[&str]) {
-    let _ = std::process::Command::new(exe).args(args).creation_flags(0x0800_0000).spawn();
+fn shutdown(args: &[&str]) {
+    let _ = std::process::Command::new(crate::open::system("shutdown.exe")).args(args).creation_flags(0x0800_0000).spawn();
 }
 
 unsafe fn launch(app: &App) {
+    crate::usage::used(&app.lname);
     if app.store {
         crate::taskbar::launch_store(&app.target, launch_icon(app));
     } else {
@@ -1366,7 +1657,7 @@ unsafe fn perform(a: A, hwnd: HWND, app: Option<App>) {
         }
         A::Lock => {
             dismiss_me(hwnd);
-            run_hidden("rundll32.exe", &["user32.dll,LockWorkStation"]);
+            let _ = windows::Win32::System::Shutdown::LockWorkStation();
         }
         A::Sleep => {
             dismiss_me(hwnd);
@@ -1378,17 +1669,17 @@ unsafe fn perform(a: A, hwnd: HWND, app: Option<App>) {
         }
         A::SignOut => {
             dismiss_me(hwnd);
-            run_hidden("shutdown.exe", &["/l"]);
+            shutdown(&["/l"]);
         }
         A::Restart => {
             dismiss_me(hwnd);
-            run_hidden("shutdown.exe", &["/r", "/t", "0"]);
+            shutdown(&["/r", "/t", "0"]);
         }
         A::Shutdown => {
             dismiss_me(hwnd);
-            run_hidden("shutdown.exe", &["/s", "/t", "0"]);
+            shutdown(&["/s", "/t", "0"]);
         }
-        A::View(_) | A::Search => {}
+        A::View(_) | A::Only(_) | A::Search => {}
     }
 }
 
@@ -1398,9 +1689,15 @@ fn activate(p: &mut St, a: A) -> Option<(A, Option<App>)> {
         A::View(v) => {
             if p.view != v {
                 p.view = v;
+                relist(p); // another number of recently used apps fits
                 p.follow_sel = true;
                 crate::config::ini_set("start_view", &v.to_string());
             }
+            None
+        }
+        A::Only(i) => {
+            show_only(p, i);
+            p.cur = Some(a);
             None
         }
         A::Search => None,
@@ -1414,29 +1711,51 @@ fn activate(p: &mut St, a: A) -> Option<(A, Option<App>)> {
                 None
             }
         }
-        A::App(pos) => {
-            Some((a, p.results.get(pos).cloned()))
-        }
+        A::App(pos) => match p.results.get(pos).cloned() {
+            Some(app) => Some((a, Some(app))),
+            None => {
+                // Enter with nothing found: maybe it is only filtered out
+                if p.only != 0 && p.counts[0] > 0 {
+                    show_only(p, 0);
+                }
+                None
+            }
+        },
         other => Some((other, None)),
     }
 }
 
-fn retype(p: &mut St) {
+fn refill(p: &mut St) {
     p.apps_ver = APPS_VER.load(Ordering::SeqCst);
-    p.results = search(&p.query);
+    let found = search(&p.query, p.only, list_cols(p.view, p.w, p.scale));
+    (p.results, p.recent, p.counts) = (found.apps, found.recent, found.counts);
+}
+
+fn retype(p: &mut St) {
+    refill(p);
     p.sel = 0;
     p.first = 0;
     p.cur = None;
     p.follow_sel = true;
 }
 
+/// Switch between everything, programs and games.
+fn show_only(p: &mut St, only: u8) {
+    p.only = only;
+    p.hover = None;
+    retype(p);
+}
+
 /// The app list changed while Start is open (something was installed or removed): show it, with
 /// the same app still selected.
 fn relist(p: &mut St) {
-    p.apps_ver = APPS_VER.load(Ordering::SeqCst);
     let at = p.results.get(p.sel).map(|a| a.target.clone());
-    p.results = search(&p.query);
-    p.sel = at.and_then(|t| p.results.iter().position(|a| a.target == t)).unwrap_or(0);
+    let was_recent = p.sel < p.recent;
+    refill(p);
+    // a recently used app is in the list twice: stay on the one that was selected
+    let from = if was_recent { 0 } else { p.recent };
+    let is = |a: &App| Some(&a.target) == at.as_ref();
+    p.sel = p.results.iter().skip(from).position(is).map(|i| i + from).or_else(|| p.results.iter().position(is)).unwrap_or(0);
 }
 
 // ============================================================================
@@ -1666,6 +1985,13 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
                 0x24 | 0x23 if has_text && !ctrl => {
                     with_st(|p| move_caret(p, vk, false, shift));
                 }
+                // Ctrl+Tab / Ctrl+Shift+Tab: everything, programs, games
+                0x09 if ctrl => {
+                    with_st(|p| {
+                        let n = FILTERS.len() as u8;
+                        show_only(p, (p.only + if shift { n - 1 } else { 1 }) % n);
+                    });
+                }
                 // Tab / Shift+Tab: the next or previous result, in any view
                 0x09 => {
                     with_st(|p| {
@@ -1721,11 +2047,13 @@ unsafe extern "system" fn start_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
 // ============================================================================
 //  Helpers for the list layouts, the help line and the power options
 // ============================================================================
-fn view_cols(view: u8) -> usize {
+/// How many apps are next to each other in a list `w` wide.
+fn list_cols(view: u8, w: i32, scale: f64) -> usize {
+    let d = |v: f32| (v * scale as f32).round() as i32;
     match view {
         0 => 1,
         1 => 2,
-        _ => 8,
+        _ => ((w - d(14.0) * 2) / d(42.0)).max(1) as usize,
     }
 }
 
@@ -1750,6 +2078,9 @@ fn help_text(p: &St, a: A) -> Option<String> {
             A::View(0) => "Show apps as a list",
             A::View(1) => "Show apps in two columns",
             A::View(_) => "Show app icons only",
+            A::Only(0) => "Show everything (Ctrl+Tab switches)",
+            A::Only(1) => "Show only programs (Ctrl+Tab switches)",
+            A::Only(_) => "Show only games (Ctrl+Tab switches)",
             A::App(pos) if p.view > 0 => {
                 let app = p.results.get(pos)?;
                 return Some(if app.tag.is_empty() { app.name.clone() } else { format!("{} ({})", app.name, app.tag) });
@@ -1804,7 +2135,7 @@ fn stand_in_icon(cv: &Canvas, tile: R, app: &App, s: f32) {
         let (l, t, r, b) = (cx - z * 0.3, cy - z * 0.2, cx + z * 0.3, cy + z * 0.24);
         cv.rrect(R { l: l as i32, t: t as i32, r: (cx - z * 0.02) as i32, b: (t + z * 0.14) as i32 }, 2.0 * s, c(200, 200, 200), 1.0);
         cv.rrect(R { l: l as i32, t: (t + z * 0.08) as i32, r: r as i32, b: b as i32 }, 2.5 * s, TEXT, 1.0);
-    } else if !app.tag.is_empty() || has(&["game", "play", "launcher"]) {
+    } else if app.kind == Kind::Game || has(&["game", "play", "launcher"]) {
         // a gamepad
         let r = R { l: (cx - z * 0.32) as i32, t: (cy - z * 0.16) as i32, r: (cx + z * 0.32) as i32, b: (cy + z * 0.18) as i32 };
         cv.rrect(r, z * 0.16, TEXT, 1.0);
@@ -1972,11 +2303,9 @@ unsafe fn clip_get(hwnd: HWND) -> Option<String> {
         if ptr.is_null() {
             return None;
         }
-        let mut n = 0;
-        while *ptr.add(n) != 0 {
-            n += 1;
-        }
-        let s = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, n));
+        // never past the end of the data: the program that copied it may have left out the NUL
+        let text = std::slice::from_raw_parts(ptr, GlobalSize(g) / 2);
+        let s = String::from_utf16_lossy(text.split(|c| *c == 0).next().unwrap_or(&[]));
         let _ = GlobalUnlock(g);
         Some(s)
     })();
@@ -2025,6 +2354,11 @@ pub fn dismiss() {
 // ============================================================================
 /// The program a shortcut points to (empty when it isn't a file, e.g. a Store app).
 fn lnk_target(path: &str) -> Option<String> {
+    lnk_target_args(path).map(|x| x.0).filter(|t| !t.is_empty())
+}
+
+/// What a shortcut opens, and the arguments it gives it.
+fn lnk_target_args(path: &str) -> Option<(String, String)> {
     use windows::Win32::System::Com::{IPersistFile, STGM_READ};
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     unsafe {
@@ -2032,11 +2366,11 @@ fn lnk_target(path: &str) -> Option<String> {
         let pf: IPersistFile = link.cast().ok()?;
         let wp = wide(path);
         pf.Load(PCWSTR(wp.as_ptr()), STGM_READ).ok()?;
-        let mut buf = [0u16; 520];
-        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-        let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let s = String::from_utf16_lossy(&buf[..n]);
-        (!s.is_empty()).then_some(s)
+        let text = |buf: &[u16]| String::from_utf16_lossy(buf.split(|c| *c == 0).next().unwrap_or(&[]));
+        let (mut target, mut args) = ([0u16; 520], [0u16; 2048]);
+        link.GetPath(&mut target, std::ptr::null_mut(), 0).ok()?;
+        let _ = link.GetArguments(&mut args);
+        Some((text(&target), text(&args)))
     }
 }
 
@@ -2074,8 +2408,8 @@ unsafe fn launch_admin(app: &App) {
         launch(app);
         return;
     }
-    let t = wide(&app.target);
-    ShellExecuteW(None, w!("runas"), PCWSTR(t.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+    crate::usage::used(&app.lname);
+    crate::open::as_admin(&app.target, "");
 }
 
 /// Opens the right-click menu for the app at result position `pos`.
@@ -2096,6 +2430,13 @@ unsafe fn app_menu(hwnd: HWND, pos: usize) {
         items.push(MenuItem::sep());
         items.push(MenuItem::new(4, if crate::taskbar::is_pinned(e) { "Unpin from taskbar" } else { "Pin to taskbar" }));
     }
+    // where the filters have it, for when AWM took it for the wrong thing
+    let game = app.kind == Kind::Game;
+    items.push(MenuItem::sep());
+    items.push(MenuItem::new(5, if game { "Move to Programs" } else { "Move to Games" }));
+    if crate::usage::known().scores.contains_key(&app.lname) {
+        items.push(MenuItem::new(6, "Forget it was used"));
+    }
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
     with_st(|p| p.ctx_menu = true);
@@ -2113,8 +2454,7 @@ unsafe fn app_menu(hwnd: HWND, pos: usize) {
                         2 => launch_admin(&app),
                         _ => {
                             if let Some(f) = &file {
-                                let args = wide(&format!("/select,\"{f}\""));
-                                ShellExecuteW(None, w!("open"), w!("explorer.exe"), PCWSTR(args.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
+                                crate::open::explorer(&format!("/select,\"{f}\""));
                             }
                         }
                     }
@@ -2123,6 +2463,16 @@ unsafe fn app_menu(hwnd: HWND, pos: usize) {
                     if let Some(e) = &exe {
                         crate::taskbar::toggle_pin(e);
                     }
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                5 | 6 => {
+                    if id == 5 {
+                        crate::usage::set_game(&app.lname, !game);
+                    } else {
+                        crate::usage::forget(&app.lname);
+                    }
+                    with_st(relist);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
                     let _ = SetForegroundWindow(hwnd);
                 }
                 // cancelled with Esc: back to the popup
@@ -2216,4 +2566,214 @@ unsafe fn pixels_icon(px: &[u32]) -> isize {
     let _ = DeleteObject(col.into());
     let _ = DeleteObject(mask.into());
     h
+}
+
+// ============================================================================
+//  Tests
+// ============================================================================
+#[cfg(test)]
+fn test_app(name: &str, kind: Kind) -> App {
+    App { name: name.into(), lname: name.to_lowercase(), target: format!("C:\\{name}.lnk"), kind, ..App::default() }
+}
+
+#[cfg(test)]
+fn names(f: &Found) -> Vec<&str> {
+    f.apps.iter().map(|a| a.name.as_str()).collect()
+}
+
+#[test]
+fn of_two_that_fit_the_one_used_lately_is_first() {
+    let apps = ["Steam", "Stellaris", "Visual Studio Code", "System Stats", "Best"].map(|n| test_app(n, Kind::Program));
+    let mut known = crate::usage::Known::default();
+    assert_eq!(names(&find(&apps, "st", 0, 1, &known)), ["Steam", "Stellaris", "System Stats", "Visual Studio Code", "Best"]);
+    known.scores = [("visual studio code".to_string(), 1.0), ("stellaris".to_string(), 3.0), ("best".to_string(), 9.0)].into();
+    // (but not before the ones that fit better)
+    assert_eq!(names(&find(&apps, "st", 0, 1, &known)), ["Stellaris", "Visual Studio Code", "Steam", "System Stats", "Best"]);
+    // and what was typed in full is what is meant
+    assert_eq!(names(&find(&apps, "steam", 0, 1, &known))[0], "Steam");
+}
+
+#[test]
+fn programs_and_games_can_be_shown_apart() {
+    let apps = [test_app("Steam", Kind::Program), test_app("Stellaris", Kind::Game), test_app("Steam Support", Kind::Link), test_app("Stage", Kind::Program)];
+    let mut known = crate::usage::Known::default();
+    let all = find(&apps, "st", 0, 1, &known);
+    assert_eq!((names(&all), all.counts), (vec!["Stage", "Steam", "Stellaris", "Steam Support"], [4, 2, 1]));
+    assert_eq!(names(&find(&apps, "st", 1, 1, &known)), ["Stage", "Steam"]);
+    assert_eq!(names(&find(&apps, "", 2, 1, &known)), ["Stellaris"]);
+    // moved by hand
+    known.games.insert("stage".into(), true);
+    assert_eq!(names(&find(&apps, "", 2, 1, &known)), ["Stellaris", "Stage"]);
+}
+
+#[test]
+fn recently_used_apps_go_above_a_long_list_in_whole_rows() {
+    let apps: Vec<App> = (10..60).map(|i| test_app(&format!("App {i}"), Kind::Program)).collect();
+    let mut known = crate::usage::Known::default();
+    assert_eq!(find(&apps, "", 0, 1, &known).recent, 0);
+    known.scores = (20..25).map(|i| (format!("app {i}"), i as f64)).collect();
+    let f = find(&apps, "", 0, 1, &known);
+    assert_eq!((f.recent, f.apps.len()), (4, 54));
+    assert_eq!(names(&f)[..5], ["App 24", "App 23", "App 22", "App 21", "App 10"]);
+    assert_eq!(find(&apps, "", 0, 2, &known).recent, 4);
+    assert_eq!(find(&apps, "", 0, 8, &known).recent, 0, "not a row of eight yet");
+    assert_eq!(find(&apps[..8], "", 0, 1, &known).recent, 0);
+    assert_eq!(find(&apps, "app", 0, 1, &known).recent, 0);
+}
+
+#[test]
+fn a_web_page_does_not_hide_the_program_with_its_name() {
+    let web = App { url: "https://www.geeks3d.com/discord/".into(), ..test_app("Discord", Kind::Link) };
+    let app = App { target: "C:\\Discord.lnk".into(), ..test_app("Discord", Kind::Program) };
+    for order in [[web.clone(), app.clone()], [app, web]] {
+        let mut list = Vec::new();
+        order.into_iter().for_each(|a| add_app(&mut list, a));
+        assert_eq!(list.len(), 1);
+        assert!(list[0].kind == Kind::Program && list[0].target == "C:\\Discord.lnk");
+    }
+    // a game and its shortcut are one, also when a file can't have the game's name
+    let game = |name: &str, dir: &str| App { url: "steam://rungameid/1".into(), dir: dir.into(), ..test_app(name, Kind::Game) };
+    let mut list = Vec::new();
+    add_app(&mut list, game("Game Two", ""));
+    add_app(&mut list, game("Game: Two", "g:\\two"));
+    assert_eq!((list.len(), list[0].name.as_str(), list[0].dir.as_str()), (1, "Game Two", "g:\\two"));
+}
+
+#[test]
+fn shortcuts_are_told_apart() {
+    let url = |u: &str| {
+        let i = url_info(&format!("[InternetShortcut]\r\nIconIndex=0\r\nURL={u}\r\n"));
+        (i.kind, i.tag)
+    };
+    assert_eq!(url("steam://rungameid/440"), (Kind::Game, "Steam"));
+    assert_eq!(url("steam://rungameid/431960"), (Kind::Program, "Steam")); // Wallpaper Engine
+    assert_eq!(url("com.epicgames.launcher://apps/fn%3A4f%3AFortnite?action=launch"), (Kind::Game, "Epic"));
+    assert_eq!(url("https://nodejs.org/"), (Kind::Link, "Web"));
+    assert_eq!(url("ms-settings:"), (Kind::Program, ""));
+
+    let known: HashSet<String> = ["c:\\roblox\\robloxplayerbeta.exe".to_string()].into();
+    let lnk = |target: &str, args: &str| lnk_info("C:\\x.lnk", target, args, &known);
+    assert_eq!(lnk("C:\\Roblox\\RobloxPlayerBeta.exe", "").kind, Kind::Game);
+    assert_eq!(lnk("G:\\SteamLibrary\\steamapps\\common\\PEAK\\PEAK.exe", "").kind, Kind::Game);
+    assert_eq!(lnk("C:\\Riot Games\\Riot Client\\RiotClientServices.exe", "--launch-product=valorant").kind, Kind::Game);
+    assert_eq!(lnk("C:\\Program Files\\Epic Games\\Launcher\\Portal\\EpicGamesLauncher.exe", "").kind, Kind::Program);
+    assert_eq!(lnk("C:\\Program Files (x86)\\Steam\\Steam.exe", "").kind, Kind::Program);
+    assert_eq!(lnk("C:\\Program Files\\VideoLAN\\VLC\\NEWS.txt", "").kind, Kind::Link);
+    assert_eq!(lnk("C:\\D\\Update.exe", "--processStart Discord.exe").exe, "c:\\d\\discord.exe");
+    assert_eq!(lnk("C:\\Windows\\Installer\\{1}\\Icon.exe", "").exe, "");
+}
+
+#[test]
+fn a_running_program_is_matched_to_its_entry() {
+    let with = |name: &str, exe: &str, dir: &str, stamp: u64| App { exe: exe.into(), dir: dir.into(), stamp, ..test_app(name, Kind::Program) };
+    let store = App { target: "shell:AppsFolder\\Claude_x!Claude".into(), store: true, ..test_app("Claude", Kind::Program) };
+    let apps = [with("Discord", "c:\\discord\\discord.exe", "", 1), with("PEAK", "", "g:\\common\\peak", 0), with("OneCommander", "", "", 1), store];
+    let of = |t: &str| entry_of(&apps, t).map(|a| a.name.as_str());
+    assert_eq!(of("C:\\Discord\\app-1.0.9164\\Discord.exe"), Some("Discord"));
+    assert_eq!(of("G:\\common\\PEAK\\bin\\game.exe"), Some("PEAK"));
+    assert_eq!(of("G:\\common\\PEAKS\\game.exe"), None);
+    assert_eq!(of("C:\\Program Files\\OneCommander\\OneCommander.exe"), Some("OneCommander"));
+    assert_eq!(of("shell:appsfolder\\claude_x!claude"), Some("Claude"));
+    assert_eq!(of("C:\\Windows\\other.exe"), None);
+}
+
+/// Not a check: the README's picture of Start, and of a search that is typed wrong (see pictures.rs).
+#[test]
+#[ignore]
+fn readme_picture_of_start() {
+    use crate::pictures::{self, S};
+    const QUERY: &str = "claculater";
+    let list = [
+        "Calculator", "Calendar", "Chat", "Cloud Drive", "Code Editor", "Downloads", "Files", "Mail", "Maps", "Music Player", "Notes", "Paint Studio",
+        "Photos", "Screen Recorder", "Terminal", "Weather", "Web Browser",
+    ];
+    let games = [("Castle of Cats", "Steam"), ("Star Courier", "Steam"), ("Turnip Tycoon", "Epic")];
+    let mut apps: Vec<App> = list.iter().map(|n| test_app(n, Kind::Program)).collect();
+    apps.extend(games.iter().map(|(n, tag)| App { tag, ..test_app(n, Kind::Game) }));
+    apps.sort_by(|a, b| a.lname.cmp(&b.lname));
+    for a in &mut apps {
+        let px = pictures::app(&a.name, ISRC);
+        let pre = |p: u32, sh: u32| (((p >> sh) & 255) * (p >> 24) / 255) << sh;
+        let px = px.iter().map(|&p| p & 0xFF00_0000 | pre(p, 16) | pre(p, 8) | pre(p, 0)).collect();
+        PIX.lock().unwrap().get_or_insert_with(HashMap::new).insert(a.name.clone(), px);
+        a.icon = Ico::Shell(a.name.clone());
+    }
+    let mut known = crate::usage::Known::default();
+    for (i, n) in ["web browser", "music player", "star courier", "code editor"].iter().enumerate() {
+        known.scores.insert(n.to_string(), 9.0 - i as f64);
+    }
+    // the real search, and it finds nothing else
+    let found = find(&apps, QUERY, 0, 1, &known);
+    assert_eq!(names(&found), ["Calculator"]);
+    std::env::set_var("USERNAME", "You");
+    let px = |v: f64| (v * S).round() as i32;
+    let (w, h) = (px(380.0), px(560.0));
+    let gap = px(24.0);
+    unsafe {
+        pictures::segoe();
+        let mut out = Back::new(gap * 3 + w * 2, gap * 2 + h);
+        let all = R { l: 0, t: 0, r: out.w, b: out.h };
+        let (sw, sh) = ((out.w as f64 / S) as i32, (out.h as f64 / S) as i32);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{sw}" height="{sh}">{}</svg>"#, pictures::dusk(0, 0, sw, sh));
+        pictures::lay(&out, &pictures::draw(&svg, out.w, out.h), out.w, (0, 0), all, 0.0);
+        for (i, q) in ["", QUERY].into_iter().enumerate() {
+            let found = find(&apps, q, 0, 1, &known);
+            let end = q.chars().count();
+            let mut st = St {
+                hwnd: pictures::window(),
+                scale: S,
+                back: Back::new(w, h),
+                w,
+                h,
+                query: q.into(),
+                caret: end,
+                anchor: end,
+                undo: Vec::new(),
+                redo: Vec::new(),
+                typing: false,
+                apps_ver: 0,
+                results: found.apps,
+                recent: found.recent,
+                counts: found.counts,
+                only: 0,
+                sel: 0,
+                first: 0,
+                rows_vis: 8,
+                rects: Vec::new(),
+                hover: None,
+                cur: None,
+                view: 0,
+                cols: 1,
+                help: None,
+                ctx_menu: false,
+                armed: None,
+                hov: [0.0; 5],
+                hov_t: 0.0,
+                follow_sel: true,
+                wheel_acc: 0,
+                rehover: false,
+                seen: 0,
+                f_med: make_font(px(15.0), 400),
+                f_small: make_font(px(12.0), 400),
+                f_user: make_font(px(14.0), 600),
+                f_name: make_font(px(14.0), 400),
+            };
+            for _ in 0..30 {
+                paint(&mut st, HDC::default());
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            let _ = GdiFlush();
+            let x = gap + i as i32 * (w + gap);
+            let at = R { l: x, t: gap, r: x + w, b: gap + h };
+            let rad = (crate::popfx::RADIUS * S) as f32;
+            for k in (1..=20).rev() {
+                let k = k * 2;
+                out.canvas().rrect(R { l: at.l - k, t: at.t - k + 8, r: at.r + k, b: at.b + k + 8 }, rad + k as f32, 0, 0.018);
+            }
+            pictures::lay(&out, &pictures::solid(&st.back), w, (x, gap), at, rad);
+            st.back.free();
+        }
+        pictures::save("start", &out, &[all], px(10.0) as f32);
+        out.free();
+    }
 }

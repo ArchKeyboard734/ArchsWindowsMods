@@ -1,24 +1,34 @@
 //! "Run as administrator": AWM elevated can move, minimise and restore admin windows (Task
 //! Manager and the like), which Windows blocks for normal programs.
 //!
-//! Switching it on relaunches AWM through the UAC prompt. Once elevated, AWM starts with Windows
-//! through a scheduled task set to "highest privileges" (so there is no prompt at each sign-in)
-//! in place of the usual Run entry.
+//! Windows asks (UAC) when it is switched on, and again whenever AWM starts. That is on purpose.
+//! Up to 0.4.0 AWM made a sign-in task that started it elevated without asking, but awm.exe is in
+//! a folder every program can write to: whatever replaced the file would have been an
+//! administrator at the next sign-in. It is also what malware does to stay on a PC, and Defender
+//! removed AWM for it.
+//!
+//! awm.ini, the environment and AWM's folder are just as open to every program. So what an
+//! elevated AWM finds there never decides which program it starts itself or which file it writes
+//! (see also open.rs and util::log_path).
 use std::ffi::c_void;
-use std::mem::{size_of, zeroed};
+use std::mem::{size_of_val, zeroed};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, BSTR, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+use windows::Win32::System::SystemServices::PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY;
+use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler};
 use windows::Win32::System::Threading::*;
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// The setting, as saved.
 pub static WANTED: AtomicBool = AtomicBool::new(false);
-
-const TASK: &str = "AWM (as administrator)";
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -26,205 +36,158 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// This process runs elevated.
 pub fn elevated() -> bool {
+    static IS: OnceLock<bool> = OnceLock::new();
+    *IS.get_or_init(|| rights(TokenElevation).is_some_and(|e| e != 0))
+}
+
+/// One of the numbers Windows keeps about what this process may do.
+fn rights(class: TOKEN_INFORMATION_CLASS) -> Option<u32> {
     unsafe {
         let mut tok = HANDLE::default();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).is_err() {
-            return false;
-        }
-        let mut e: TOKEN_ELEVATION = zeroed();
-        let mut got = 0u32;
-        let ok = GetTokenInformation(tok, TokenElevation, Some(&mut e as *mut _ as *mut c_void), size_of::<TOKEN_ELEVATION>() as u32, &mut got).is_ok();
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok).ok()?;
+        let (mut v, mut got) = (0u32, 0u32);
+        let ok = GetTokenInformation(tok, class, Some(&mut v as *mut _ as *mut c_void), size_of_val(&v) as u32, &mut got).is_ok();
         let _ = CloseHandle(tok);
-        ok && e.TokenIsElevated != 0
+        ok.then_some(v)
     }
+}
+
+/// First thing in an elevated AWM: from here on it doesn't follow a folder that a normal program
+/// made point somewhere else (a junction). What AWM saves in its own folder could otherwise be
+/// sent to a protected one.
+pub fn distrust_junctions() {
+    if !elevated() {
+        return;
+    }
+    let mut p = PROCESS_MITIGATION_REDIRECTION_TRUST_POLICY::default();
+    p.Anonymous.Flags = 1; // EnforceRedirectionTrust
+    // (a Windows that is too old for this says no, and nothing changes)
+    let _ = unsafe { SetProcessMitigationPolicy(ProcessRedirectionTrustPolicy, &p as *const _ as *const c_void, size_of_val(&p)) };
 }
 
 /// Start AWM again, elevated (UAC asks) or as a normal program, handing over to it: it waits
 /// for this one to end. False when it didn't start (the prompt was declined).
-pub fn relaunch(as_admin: bool) -> bool {
+fn relaunch(as_admin: bool) -> bool {
     let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = exe.display().to_string();
     let args = format!("--handoff {}", std::process::id());
-    // also as a file: a launch through Explorer carries no arguments
-    if let Some(p) = handoff_file() {
-        let _ = std::fs::write(&p, std::process::id().to_string());
+    if !as_admin {
+        let ok = crate::open::through_explorer("open", &exe, &args);
+        crate::util::log(&format!("admin: relaunch as a normal program: {}", if ok { "started" } else { "failed" }));
+        return ok;
     }
+    let (file, params) = (wide(&exe), wide(&args));
     unsafe {
-        if as_admin {
-            let file = wide(&exe.display().to_string());
-            let params = wide(&args);
-            let mut sei: SHELLEXECUTEINFOW = zeroed();
-            sei.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
-            sei.fMask = SEE_MASK_NOASYNC;
-            sei.lpVerb = w!("runas");
-            sei.lpFile = PCWSTR(file.as_ptr());
-            sei.lpParameters = PCWSTR(params.as_ptr());
-            sei.nShow = SW_SHOWNORMAL.0;
-            let ok = ShellExecuteExW(&mut sei).is_ok();
-            crate::util::log(&format!("admin: relaunch elevated: {}", if ok { "started" } else { "declined" }));
-            ok
-        } else {
-            // a program started by Explorer runs as a normal (not elevated) one
-            let file = wide("explorer.exe");
-            let params = wide(&exe.display().to_string());
-            let r = ShellExecuteW(None, w!("open"), PCWSTR(file.as_ptr()), PCWSTR(params.as_ptr()), PCWSTR::null(), SW_SHOWNORMAL);
-            let ok = r.0 as isize > 32;
-            crate::util::log(&format!("admin: relaunch as a normal program: {}", if ok { "started" } else { "failed" }));
-            ok
-        }
+        let mut sei: SHELLEXECUTEINFOW = zeroed();
+        sei.cbSize = size_of_val(&sei) as u32;
+        sei.fMask = SEE_MASK_NOASYNC;
+        sei.lpVerb = w!("runas");
+        sei.lpFile = PCWSTR(file.as_ptr());
+        sei.lpParameters = PCWSTR(params.as_ptr());
+        sei.nShow = SW_SHOWNORMAL.0;
+        let ok = ShellExecuteExW(&mut sei).is_ok();
+        crate::util::log(&format!("admin: relaunch elevated: {}", if ok { "started" } else { "declined" }));
+        ok
     }
 }
 
-fn handoff_file() -> Option<std::path::PathBuf> {
-    Some(std::path::Path::new(&std::env::var_os("APPDATA")?).join("AWM").join("handoff"))
-}
-
-/// The AWM being replaced (`--handoff <pid>`, or the hand-off file written in the last 20 s):
-/// wait (up to 15 s) for it to end before starting.
+/// The AWM being replaced (`--handoff <pid>`): wait (up to 15 s) for it to end before starting.
 pub fn wait_for_handoff() {
-    let mut pid: Option<u32> = None;
-    let mut args = std::env::args();
-    while let Some(a) = args.next() {
-        if a == "--handoff" {
-            pid = args.next().and_then(|p| p.parse::<u32>().ok());
-        }
-    }
-    if let Some(p) = handoff_file() {
-        let fresh = std::fs::metadata(&p).ok().and_then(|m| m.modified().ok()).and_then(|t| t.elapsed().ok()).map(|e| e.as_secs() < 20).unwrap_or(false);
-        if pid.is_none() && fresh {
-            pid = std::fs::read_to_string(&p).ok().and_then(|s| s.trim().parse().ok());
-        }
-        let _ = std::fs::remove_file(&p);
-    }
-    let Some(pid) = pid.filter(|p| *p != std::process::id()) else { return };
+    let mut args = std::env::args().skip_while(|a| a != "--handoff").skip(1);
+    let Some(pid) = args.next().and_then(|p| p.parse::<u32>().ok()).filter(|p| *p != std::process::id()) else { return };
     unsafe {
         if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
-            crate::util::log(&format!("admin: waiting for the AWM being replaced ({pid})"));
             WaitForSingleObject(h, 15000);
             let _ = CloseHandle(h);
         }
     }
 }
 
-/// Run schtasks.exe hidden and wait for it. True when it succeeded.
-fn schtasks(args: &str) -> bool {
-    let mut cmd = std::process::Command::new("schtasks.exe");
-    use std::os::windows::process::CommandExt;
-    cmd.raw_arg(args).creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    matches!(cmd.status(), Ok(s) if s.success())
+/// The setting is on, but this AWM is a normal program. One that another AWM started leaves it at
+/// that: where elevating doesn't work, AWM would be starting itself over and over.
+fn should_elevate() -> bool {
+    WANTED.load(Ordering::Relaxed) && !elevated() && !std::env::args().any(|a| a == "--handoff" || a == "--no-elevate")
 }
 
-fn task_exists() -> bool {
-    schtasks(&format!("/Query /TN \"{TASK}\""))
+/// Windows is set to give an administrator's programs more rights without asking (the lowest UAC
+/// setting).
+fn never_asks() -> bool {
+    let key = w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System");
+    rights(TokenElevationType) == Some(TokenElevationTypeLimited.0 as u32)
+        && crate::startup::reg_number(HKEY_LOCAL_MACHINE, key, w!("ConsentPromptBehaviorAdmin")) == Some(0)
 }
 
-/// Start with Windows, elevated: the scheduled task. Needs AWM to be elevated already.
-fn make_task() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
-    let user = format!("{}\\{}", std::env::var("USERDOMAIN").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default());
-    let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
-    // the defaults schtasks would give (stop after 3 days, not on battery) don't suit AWM
-    let xml = format!(
-        r#"<?xml version="1.0" encoding="UTF-16"?>
-<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
-  <Triggers><LogonTrigger><Enabled>true</Enabled><UserId>{u}</UserId></LogonTrigger></Triggers>
-  <Principals><Principal id="Author"><UserId>{u}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal></Principals>
-  <Settings>
-    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
-    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
-    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
-    <AllowHardTerminate>true</AllowHardTerminate>
-    <StartWhenAvailable>false</StartWhenAvailable>
-    <IdleSettings><StopOnIdleEnd>false</StopOnIdleEnd><RestartOnIdle>false</RestartOnIdle></IdleSettings>
-    <AllowStartOnDemand>true</AllowStartOnDemand>
-    <Enabled>true</Enabled>
-    <Hidden>false</Hidden>
-    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
-    <Priority>5</Priority>
-  </Settings>
-  <Actions Context="Author"><Exec><Command>{e}</Command></Exec></Actions>
-</Task>"#,
-        u = esc(&user),
-        e = esc(&exe.display().to_string())
-    );
-    let path = std::env::temp_dir().join("awm-task.xml");
-    // UTF-16 with its byte-order mark, as the task scheduler expects
-    let mut bytes = vec![0xFF, 0xFE];
-    for u in xml.encode_utf16() {
-        bytes.extend_from_slice(&u.to_le_bytes());
-    }
-    if std::fs::write(&path, bytes).is_err() {
-        return false;
-    }
-    let ok = schtasks(&format!("/Create /TN \"{TASK}\" /XML \"{}\" /F", path.display()));
-    let _ = std::fs::remove_file(&path);
-    crate::util::log(&format!("admin: sign-in task {}", if ok { "made" } else { "could not be made" }));
-    ok
+/// Before the bars are there: when Windows won't ask, come back elevated right away, instead of
+/// showing the bars twice. True when the elevated one is on its way and this one has to end.
+pub fn elevate_unasked() -> bool {
+    should_elevate() && never_asks() && relaunch(true)
 }
 
-fn remove_task() {
-    if task_exists() {
-        let ok = schtasks(&format!("/Delete /TN \"{TASK}\" /F"));
-        crate::util::log(&format!("admin: sign-in task {}", if ok { "removed" } else { "could not be removed" }));
+/// Once AWM is up: ask to come back elevated. The bars are there and work while the prompt waits
+/// for an answer; declined, AWM carries on as it is.
+pub fn ask_at_launch() {
+    if !should_elevate() {
+        return;
     }
-}
-
-/// How AWM starts with Windows: true when the elevated task takes care of it (the Run entry is
-/// then left out). Called whenever the start-with-Windows choice is applied.
-pub fn sync_startup(start_with_windows: bool) -> bool {
-    let want_task = start_with_windows && WANTED.load(Ordering::Relaxed);
-    if !elevated() {
-        // can't change the task: keep whatever is there, and use it if it is
-        return want_task && task_exists();
-    }
-    if want_task {
-        task_exists() || make_task()
-    } else {
-        remove_task();
-        false
-    }
-}
-
-/// At launch, before anything else: with the setting on, come back elevated. False when AWM
-/// should carry on in this process.
-pub fn elevate_at_launch() -> bool {
-    if !WANTED.load(Ordering::Relaxed) || elevated() || std::env::args().any(|a| a == "--no-elevate") {
-        return false;
-    }
-    relaunch(true)
+    std::thread::spawn(|| {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        if relaunch(true) {
+            crate::tray::quit();
+        }
+    });
 }
 
 /// Switched in Settings.
 pub fn set_wanted(on: bool) {
-    if on == WANTED.load(Ordering::Relaxed) {
+    if on == WANTED.swap(on, Ordering::Relaxed) {
         return;
     }
-    if on && !elevated() {
-        // ask first; declined, the setting stays off
-        crate::config::ini_set("admin", "true");
-        WANTED.store(true, Ordering::Relaxed);
-        if relaunch(true) {
-            crate::tray::quit();
-        } else {
-            crate::config::ini_set("admin", "false");
-            WANTED.store(false, Ordering::Relaxed);
-        }
-        return;
-    }
-    WANTED.store(on, Ordering::Relaxed);
     crate::config::ini_set("admin", if on { "true" } else { "false" });
-    crate::startup::sync(crate::util::awm_off());
-    if !on && elevated() {
-        // back to a normal program
-        if relaunch(false) {
-            crate::tray::quit();
-        }
+    if on == elevated() {
+        return;
+    }
+    if !on {
+        // (not on this thread: it waits for Explorer)
+        std::thread::spawn(|| {
+            if relaunch(false) {
+                crate::tray::quit();
+            }
+        });
+    } else if relaunch(true) {
+        crate::tray::quit();
+    } else {
+        // declined: the setting stays off
+        crate::config::ini_set("admin", "false");
+        WANTED.store(false, Ordering::Relaxed);
     }
 }
 
-/// Elevated, let a normal AWM (a second launch, which asks this one to show its settings) still
-/// reach the tray window.
+/// The sign-in task AWM made up to 0.4.0 (see above) goes as soon as AWM may remove it.
+pub fn remove_old_task() {
+    const TASK: &str = "AWM (as administrator)";
+    if !elevated() || !std::path::Path::new(&crate::open::system("Tasks")).join(TASK).exists() {
+        return;
+    }
+    let removed = unsafe {
+        CoCreateInstance::<_, ITaskService>(&TaskScheduler, None, CLSCTX_INPROC_SERVER).and_then(|tasks| {
+            let none = VARIANT::default();
+            tasks.Connect(&none, &none, &none, &none)?;
+            tasks.GetFolder(&BSTR::from("\\"))?.DeleteTask(&BSTR::from(TASK), 0)
+        })
+    };
+    crate::util::log(&format!("admin: the old sign-in task: {}", removed.map_or_else(|e| format!("not removed ({e})"), |_| "removed".into())));
+}
+
+/// Windows keeps the messages of normal programs away from an elevated one. These still get to
+/// the tray window: a second launch, which asks this one to show its settings, and relaunch.ps1,
+/// which asks it to quit. And to every window: Explorer telling that it made a new taskbar.
 pub fn allow_messages(tray: HWND) {
     unsafe {
-        let _ = ChangeWindowMessageFilterEx(tray, crate::tray::WM_SHOW_SETTINGS, MSGFLT_ALLOW, None);
+        for msg in [crate::tray::WM_SHOW_SETTINGS, crate::tray::WM_QUIT_AWM] {
+            let _ = ChangeWindowMessageFilterEx(tray, msg, MSGFLT_ALLOW, None);
+        }
+        let _ = ChangeWindowMessageFilter(RegisterWindowMessageW(w!("TaskbarCreated")), MSGFLT_ADD);
     }
 }

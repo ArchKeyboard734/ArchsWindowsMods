@@ -558,9 +558,12 @@ impl Back {
         bmi.bmiHeader.biCompression = BI_RGB.0;
         let mut bits: *mut c_void = std::ptr::null_mut();
         let bmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap_or_default();
+        // Windows had no memory for it: an empty one, so nothing is drawn this time
+        let (w, h) = if bits.is_null() { (0, 0) } else { (w, h) };
+        let bits = if bits.is_null() { std::ptr::NonNull::<u32>::dangling().as_ptr() } else { bits as *mut u32 };
         let dc = CreateCompatibleDC(None);
         let old = SelectObject(dc, bmp.into());
-        Back { dc, bmp, old, w, h, bits: bits as *mut u32 }
+        Back { dc, bmp, old, w, h, bits }
     }
 
     pub fn canvas(&self) -> Canvas {
@@ -585,6 +588,9 @@ impl Back {
 
 /// Draw text with GDI (ClearType) into the backbuffer.
 pub unsafe fn text(dc: HDC, font: isize, s: &str, r: R, col: Col, flags: DRAW_TEXT_FORMAT) {
+    if s.is_empty() {
+        return; // DrawTextW reads the first letter even when told there is none, which crashes
+    }
     let old = SelectObject(dc, HGDIOBJ(font as *mut c_void));
     SetBkMode(dc, TRANSPARENT);
     SetTextColor(dc, colorref(col));
@@ -612,4 +618,19 @@ pub unsafe fn make_font(px: i32, weight: i32) -> isize {
         windows::core::w!("Segoe UI"),
     )
     .0 as isize
+}
+
+#[test]
+fn text_that_is_empty_draws_nothing() {
+    unsafe {
+        let mut b = Back::new(40, 20);
+        let f = make_font(12, 400);
+        let r = R { l: 0, t: 0, r: 40, b: 20 };
+        text(b.dc, f, "", r, c(255, 255, 255), DT_LEFT);
+        assert!(b.px().iter().all(|p| p & 0xFF_FFFF == 0));
+        text(b.dc, f, "A", r, c(255, 255, 255), DT_LEFT);
+        assert!(b.px().iter().any(|p| p & 0xFF_FFFF != 0));
+        b.free();
+        let _ = DeleteObject(HGDIOBJ(f as *mut c_void));
+    }
 }

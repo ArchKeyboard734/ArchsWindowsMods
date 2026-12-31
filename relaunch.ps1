@@ -21,7 +21,11 @@ if (-not $Exe) {
 }
 $Exe = (Resolve-Path $Exe).Path
 
-Add-Type -Namespace AWM -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool PostThreadMessage(uint id, uint msg, IntPtr w, IntPtr l);'
+Add-Type -Namespace AWM -Name Win -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool PostThreadMessage(uint id, uint msg, IntPtr w, IntPtr l);
+[DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string title);
+'@
 
 # a running exe can't be overwritten, but it can be renamed: everything is ready before AWM goes
 New-Item -ItemType Directory -Force (Split-Path $live) | Out-Null
@@ -30,7 +34,8 @@ $new = Join-Path (Split-Path $live) 'awm.new.exe'
 Copy-Item $Exe $new -Force
 # the backup is the version that is running now, wherever it runs from
 $running = @(Get-Process awm, awm.old -ErrorAction SilentlyContinue)
-$good = if ($running) { $running[0].Path } else { $live }
+# (Windows doesn't tell where an AWM that is running as administrator is: that is the usual place)
+$good = if ($running -and $running[0].Path) { $running[0].Path } else { $live }
 if ($good -ne $old -and (Test-Path $good)) {
     if (Test-Path $old) { Remove-Item $old -Force }
     Move-Item $good $old
@@ -41,6 +46,9 @@ Move-Item $new $live
 # WM_QUIT lets it save an image that is being edited and put everything back (hidden windows, the
 # Windows taskbar) before it ends
 $t = [Diagnostics.Stopwatch]::StartNew()
+# one that is running as administrator only listens to this (WM_QUIT_AWM in src/tray.rs)
+$tray = [AWM.Win]::FindWindowEx([IntPtr]-3, [IntPtr]::Zero, 'AWMTray', 'AWM')
+if ($tray -ne [IntPtr]::Zero) { [void][AWM.Win]::PostMessage($tray, 0x8003, [IntPtr]::Zero, [IntPtr]::Zero) }
 foreach ($p in $running) {
     foreach ($th in $p.Threads) { [void][AWM.Win]::PostThreadMessage($th.Id, 0x12, [IntPtr]::Zero, [IntPtr]::Zero) }
 }
@@ -51,7 +59,8 @@ foreach ($p in $running) {
 Start-Process explorer.exe -ArgumentList "`"$live`""
 while (-not ($n = Get-Process awm -ErrorAction SilentlyContinue) -and $t.ElapsedMilliseconds -lt 10000) { Start-Sleep -Milliseconds 50 }
 $ms = $t.ElapsedMilliseconds
-if (-not $n -or $n.WaitForExit(4000)) {
+# with "Run as administrator" on, it ends as soon as the user lets an elevated one take over
+if (-not $n -or ($n.WaitForExit(4000) -and -not ($n = Get-Process awm -ErrorAction SilentlyContinue))) {
     # it didn't last: back to the version before, so there is a taskbar
     Move-Item $live $new
     Copy-Item $old $live

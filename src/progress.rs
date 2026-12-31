@@ -107,6 +107,12 @@ pub fn start() {
         let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("AWMTaskband"), w!(""), WS_POPUP, 0, 0, 0, 0, None, None, Some(inst), None) else {
             return;
         };
+        if crate::admin::elevated() {
+            // Windows would keep the messages of normal programs away from an elevated AWM
+            for msg in WM_USER + 40..WM_USER + 100 {
+                let _ = ChangeWindowMessageFilterEx(h, msg, MSGFLT_ALLOW, None);
+            }
+        }
         HWND_.with(|x| x.set(h.0 as isize));
         hook();
     }
@@ -184,6 +190,9 @@ unsafe extern "system" fn proc_(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
         // the first few of each kind of message, per window
         let first = LOGGED.with(|l| {
             let mut l = l.borrow_mut();
+            if l.len() >= 500 {
+                return false; // any program can send these: the list must not grow forever
+            }
             let n = l.entry((msg, wp.0 as isize)).or_insert(0);
             *n += 1;
             *n <= 6
@@ -293,4 +302,10 @@ pub fn overlay_busy(now: f64) -> bool {
         });
         o.values().any(|x| now - x.t < OVERLAY_IN_MS + 50.0 || x.gone.is_some())
     })
+}
+
+/// As if window `hwnd` had reported this progress (for the README's pictures).
+#[cfg(test)]
+pub fn pretend(hwnd: isize, frac: f32) {
+    PROG.with(|p| p.borrow_mut().insert(hwnd, P { state: TBPF_NORMAL, value: (frac * 65535.0) as u64 }));
 }

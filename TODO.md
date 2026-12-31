@@ -11,8 +11,13 @@ The working list, so it survives interruptions. Done items move to the bottom.
       needs checking)
 - [ ] Check with a real USB drive: the bar button shows up, Eject works, the message when a
       program still uses the drive
-- [ ] Check "Run as administrator": the UAC prompt, the hand-over, start at sign-in through
-      the task, and Task Manager can be minimised and restored
+- [ ] Check "Run as administrator": the UAC prompt (also at sign-in, where the bars must be
+      there before it is answered), the hand-over, Task Manager can be minimised and restored,
+      and apps opened from the bar and Start are not elevated
+- [ ] DLLs next to awm.exe: Windows looks there first for ten that AWM needs (version, winmm,
+      dwmapi, ...), so one that ends up in Downloads is loaded. `loadFrom` lines in
+      res/awm.manifest fix it, but a mistake there keeps AWM from starting: try it on
+      Windows 10 and 11 first
 - [ ] Push the local commits to GitHub (needs a GitHub sign-in on this PC)
 
 ## Ideas
@@ -23,8 +28,8 @@ The working list, so it survives interruptions. Done items move to the bottom.
 
 ## Done
 
-- [x] "Run as administrator" in Settings (General): relaunches through UAC; starts at sign-in
-      through an elevated scheduled task in place of the Run entry
+- [x] "Run as administrator" in Settings (General): relaunches through UAC, again at every start
+      (no sign-in task: that was a security hole, and Defender removed AWM for it)
 - [x] USB drives: a bar button while one is plugged in; eject (like Safely Remove) and open
 - [x] Network menu: Wi-Fi switch on its own row, nearby networks, click to join or leave
 - [x] Volume menu: output device dropdown above the slider; plain round slider knob

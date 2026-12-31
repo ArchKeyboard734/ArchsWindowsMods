@@ -2,7 +2,9 @@
 //! those (button list, icon handle, tooltip) out of Explorer's memory and, to click an icon,
 //! post the mouse click to the real toolbar so Explorer forwards it exactly like normal.
 //! This works with the native taskbar hidden.
+use std::cell::RefCell;
 use std::ffi::c_void;
+use std::rc::Rc;
 
 use windows::core::{w, BOOL};
 use windows::Win32::Foundation::*;
@@ -29,22 +31,42 @@ pub struct TrayIcon {
     pub system: bool, // owned by Explorer itself (volume, network, ...)
 }
 
+/// A little memory in Explorer, where its toolbars put their answers, and the right to read them.
 struct Remote {
+    pid: u32,
     proc: HANDLE,
     mem: *mut c_void,
 }
 
+thread_local! {
+    static REMOTE: RefCell<Option<Rc<Remote>>> = const { RefCell::new(None) };
+}
+
 impl Remote {
-    unsafe fn open(hwnd: HWND) -> Option<Remote> {
+    /// The one for the process that owns `hwnd`. It is kept as long as that Explorer runs: the
+    /// icons are read more than once a second, and that is no reason to keep opening Explorer.
+    unsafe fn of(hwnd: HWND) -> Option<Rc<Remote>> {
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let proc = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, false, pid).ok()?;
+        REMOTE.with(|r| {
+            let mut r = r.borrow_mut();
+            // (a restarted Explorer can get the same id; the old one's memory can't be read then)
+            if !r.as_ref().is_some_and(|x| x.pid == pid && x.read(x.mem, &mut [0u8; 1])) {
+                *r = Remote::open(pid).map(Rc::new);
+            }
+            r.clone()
+        })
+    }
+
+    unsafe fn open(pid: u32) -> Option<Remote> {
+        // only what this needs: AWM never writes in Explorer's memory
+        let proc = OpenProcess(PROCESS_VM_OPERATION | PROCESS_VM_READ, false, pid).ok()?;
         let mem = VirtualAllocEx(proc, None, 4096, MEM_COMMIT, PAGE_READWRITE);
         if mem.is_null() {
             let _ = CloseHandle(proc);
             return None;
         }
-        Some(Remote { proc, mem })
+        Some(Remote { pid, proc, mem })
     }
 
     unsafe fn read(&self, addr: *const c_void, buf: &mut [u8]) -> bool {
@@ -167,7 +189,7 @@ pub fn scan() -> Vec<TrayIcon> {
     let mut seen: Vec<isize> = Vec::new();
     unsafe {
         for tb in toolbars() {
-            let Some(rem) = Remote::open(tb.hwnd) else { continue };
+            let Some(rem) = Remote::of(tb.hwnd) else { continue };
             let mut explorer_pid = 0u32;
             GetWindowThreadProcessId(tb.hwnd, Some(&mut explorer_pid));
             let mut res = 0usize;
@@ -299,7 +321,7 @@ unsafe fn post_to_button(owner: isize, uid: u32, msgs: &[(u32, usize)]) -> bool 
     allow_front(owner);
     {
         for tb in toolbars() {
-            let Some(rem) = Remote::open(tb.hwnd) else { continue };
+            let Some(rem) = Remote::of(tb.hwnd) else { continue };
             let mut res = 0usize;
             let ok = SendMessageTimeoutW(tb.hwnd, TB_BUTTONCOUNT, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 120, Some(&mut res));
             if ok.0 == 0 {

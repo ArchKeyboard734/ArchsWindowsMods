@@ -38,9 +38,15 @@ pub fn write_whole(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     done
 }
 
+/// Where the log goes, when one is asked for. An AWM that runs as administrator could write to any
+/// file, and any program can change that setting: it only ever uses awm.log in its own folder.
+pub fn log_path() -> Option<String> {
+    let path = std::env::var("AWM_LOG").ok().or_else(|| LOG_PATH.get().cloned()).filter(|p| !p.is_empty())?;
+    Some(if crate::admin::elevated() { crate::config::ini_path().with_file_name("awm.log").display().to_string() } else { path })
+}
+
 pub fn log(msg: &str) {
-    let path = std::env::var("AWM_LOG").ok().or_else(|| LOG_PATH.get().filter(|p| !p.is_empty()).cloned());
-    if let Some(path) = path {
+    if let Some(path) = log_path() {
         // it is only for looking into problems: one old file is kept, and the new one starts over
         if std::fs::metadata(&path).is_ok_and(|m| m.len() > LOG_MAX) {
             let _ = std::fs::rename(&path, format!("{path}.old"));
@@ -63,6 +69,20 @@ pub fn now_ms() -> f64 {
         let _ = QueryPerformanceCounter(&mut c);
     }
     c as f64 * 1000.0 / f
+}
+
+/// How long ago this process was started.
+pub fn process_ms() -> f64 {
+    use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+    use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+    let (mut born, mut a, mut b, mut c) = (FILETIME::default(), FILETIME::default(), FILETIME::default(), FILETIME::default());
+    unsafe {
+        if GetProcessTimes(GetCurrentProcess(), &mut born, &mut a, &mut b, &mut c).is_err() {
+            return 0.0;
+        }
+        let t = |f: FILETIME| ((f.dwHighDateTime as u64) << 32 | f.dwLowDateTime as u64) as f64;
+        (t(GetSystemTimeAsFileTime()) - t(born)) / 10_000.0
+    }
 }
 
 pub fn lerp(a: f64, b: f64, p: f64) -> f64 {

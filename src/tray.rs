@@ -29,6 +29,8 @@ const ID_OFF: usize = 7;
 static TRAY: AtomicIsize = AtomicIsize::new(0);
 /// posted by a second launch of awm.exe: show the settings
 pub const WM_SHOW_SETTINGS: u32 = WM_APP + 2;
+/// posted by relaunch.ps1: end, a new build takes over
+pub const WM_QUIT_AWM: u32 = WM_APP + 3;
 
 
 /// AWM's logo (res/awm.svg, compiled into the exe as icon 1; the grey "AWM is off" copy is
@@ -176,6 +178,10 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_SHOW_SETTINGS => {
             crate::settings::open();
+            LRESULT(0)
+        }
+        WM_QUIT_AWM => {
+            quit();
             LRESULT(0)
         }
         WM_COMMAND => {

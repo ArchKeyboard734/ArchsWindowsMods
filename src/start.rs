@@ -2676,3 +2676,104 @@ fn a_running_program_is_matched_to_its_entry() {
     assert_eq!(of("shell:appsfolder\\claude_x!claude"), Some("Claude"));
     assert_eq!(of("C:\\Windows\\other.exe"), None);
 }
+
+/// Not a check: the README's picture of Start, and of a search that is typed wrong (see pictures.rs).
+#[test]
+#[ignore]
+fn readme_picture_of_start() {
+    use crate::pictures::{self, S};
+    const QUERY: &str = "claculater";
+    let list = [
+        "Calculator", "Calendar", "Chat", "Cloud Drive", "Code Editor", "Downloads", "Files", "Mail", "Maps", "Music Player", "Notes", "Paint Studio",
+        "Photos", "Screen Recorder", "Terminal", "Weather", "Web Browser",
+    ];
+    let games = [("Castle of Cats", "Steam"), ("Star Courier", "Steam"), ("Turnip Tycoon", "Epic")];
+    let mut apps: Vec<App> = list.iter().map(|n| test_app(n, Kind::Program)).collect();
+    apps.extend(games.iter().map(|(n, tag)| App { tag, ..test_app(n, Kind::Game) }));
+    apps.sort_by(|a, b| a.lname.cmp(&b.lname));
+    for a in &mut apps {
+        let px = pictures::app(&a.name, ISRC);
+        let pre = |p: u32, sh: u32| (((p >> sh) & 255) * (p >> 24) / 255) << sh;
+        let px = px.iter().map(|&p| p & 0xFF00_0000 | pre(p, 16) | pre(p, 8) | pre(p, 0)).collect();
+        PIX.lock().unwrap().get_or_insert_with(HashMap::new).insert(a.name.clone(), px);
+        a.icon = Ico::Shell(a.name.clone());
+    }
+    let mut known = crate::usage::Known::default();
+    for (i, n) in ["web browser", "music player", "star courier", "code editor"].iter().enumerate() {
+        known.scores.insert(n.to_string(), 9.0 - i as f64);
+    }
+    // the real search, and it finds nothing else
+    let found = find(&apps, QUERY, 0, 1, &known);
+    assert_eq!(names(&found), ["Calculator"]);
+    std::env::set_var("USERNAME", "You");
+    let px = |v: f64| (v * S).round() as i32;
+    let (w, h) = (px(380.0), px(560.0));
+    let gap = px(24.0);
+    unsafe {
+        pictures::segoe();
+        let mut out = Back::new(gap * 3 + w * 2, gap * 2 + h);
+        let all = R { l: 0, t: 0, r: out.w, b: out.h };
+        let (sw, sh) = ((out.w as f64 / S) as i32, (out.h as f64 / S) as i32);
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{sw}" height="{sh}">{}</svg>"#, pictures::dusk(0, 0, sw, sh));
+        pictures::lay(&out, &pictures::draw(&svg, out.w, out.h), out.w, (0, 0), all, 0.0);
+        for (i, q) in ["", QUERY].into_iter().enumerate() {
+            let found = find(&apps, q, 0, 1, &known);
+            let end = q.chars().count();
+            let mut st = St {
+                hwnd: pictures::window(),
+                scale: S,
+                back: Back::new(w, h),
+                w,
+                h,
+                query: q.into(),
+                caret: end,
+                anchor: end,
+                undo: Vec::new(),
+                redo: Vec::new(),
+                typing: false,
+                apps_ver: 0,
+                results: found.apps,
+                recent: found.recent,
+                counts: found.counts,
+                only: 0,
+                sel: 0,
+                first: 0,
+                rows_vis: 8,
+                rects: Vec::new(),
+                hover: None,
+                cur: None,
+                view: 0,
+                cols: 1,
+                help: None,
+                ctx_menu: false,
+                armed: None,
+                hov: [0.0; 5],
+                hov_t: 0.0,
+                follow_sel: true,
+                wheel_acc: 0,
+                rehover: false,
+                seen: 0,
+                f_med: make_font(px(15.0), 400),
+                f_small: make_font(px(12.0), 400),
+                f_user: make_font(px(14.0), 600),
+                f_name: make_font(px(14.0), 400),
+            };
+            for _ in 0..30 {
+                paint(&mut st, HDC::default());
+                std::thread::sleep(std::time::Duration::from_millis(16));
+            }
+            let _ = GdiFlush();
+            let x = gap + i as i32 * (w + gap);
+            let at = R { l: x, t: gap, r: x + w, b: gap + h };
+            let rad = (crate::popfx::RADIUS * S) as f32;
+            for k in (1..=20).rev() {
+                let k = k * 2;
+                out.canvas().rrect(R { l: at.l - k, t: at.t - k + 8, r: at.r + k, b: at.b + k + 8 }, rad + k as f32, 0, 0.018);
+            }
+            pictures::lay(&out, &pictures::solid(&st.back), w, (x, gap), at, rad);
+            st.back.free();
+        }
+        pictures::save("start", &out, &[all], px(10.0) as f32);
+        out.free();
+    }
+}

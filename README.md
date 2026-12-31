@@ -26,14 +26,51 @@ versions, what you did, what you expected and what happened.
 
 ## What's in it
 
-| Module | What it does |
-|---|---|
-| **🧭 Taskbar** | A bar on any edge of every monitor, in place of the Windows one. Pinned and open apps, live previews, download progress, attention flashes, tray icons, media, network, volume and a big clock. |
-| **🚀 Start** | The Windows key opens AWM's own Start: search, pinned apps, Store apps, and your Steam and Epic games. |
-| **👋 Flick windows** | Grab a window by its title bar and flick it to another monitor (it goes fullscreen there), up for fullscreen, down to minimise. |
-| **✂️ EZ Image** | Snip a window or an area, keep every image you copy in a gallery (GIFs, SVGs and links to them too), and edit with crop, pen, shapes, a colour picker, eraser, pixelate and rotate. |
+### 🧭 Taskbar
+
+**Annoyed by how badly the Windows taskbar works on the side of your screen?** AWM's is made for it.
+Put a bar on any edge of every monitor, one or two columns of icons wide, and pick what each screen
+shows: your apps, tray icons, media controls, network, volume and a big clock. Hover an app for a live
+preview of its windows, see downloads fill up right under the icon, and get a flash when an app wants
+your attention.
+
+<p align="center"><img src="res/readme/taskbar.png" width="680" alt="The same made-up apps on the left side of the screen: Windows 10's taskbar has one column of small icons and is full, AWM's has two columns of bigger icons and room to spare"></p>
+<p align="center"><sub>The same apps on both. They are made up, and the Windows 10 taskbar is a drawing of one at its default width.</sub></p>
+
+Want even more room for your apps? Make the quick settings small. **Small quick settings icons** in
+Settings does all of them, or right-click just one on the bar and pick **Small icon** (for the scissors,
+that button is in the gallery).
+
+<p align="center"><img src="res/readme/small.png" width="680" alt="Two AWM taskbars with the same apps: with normal quick settings, and with small ones that fit in one row and leave room for 4 more apps"></p>
+
+### 🚀 Start
+
+**Know what you want, but not feeling like typing all of it?** Press the Windows key and type `btd6` for
+Bloons TD 6, `tf2` for Team Fortress 2 or `gta 5` for Grand Theft Auto V. Typos are fine too: `spotofy`
+still finds Spotify. Your programs, Store apps, and Steam and Epic games are all in one place, and
+when several fit, the one you used last comes first.
+
+<p align="center"><img src="res/readme/start.png" width="760" alt="AWM's Start with a list of apps, and next to it a search for claculater that finds Calculator"></p>
+
+### 👋 Flick windows
+
+**Ever wanted your windows to feel a bit more fluid?** Grab one by its title bar and throw it. Flick it
+at another monitor and it flies over and goes fullscreen there. Flick it up for fullscreen, or down to
+minimise it.
+
+### ✂️ EZ Image
+
+**Tired of having your screenshots, copied images and image editor in three different places?** Now they
+are in one. Snip a window or an area, and it lands in the same gallery as the images you copy (GIFs,
+SVGs and links to them too). Click one to crop it, draw on it, pixelate the private bits or rotate
+it, then paste it or drag it straight into another app.
+
+<p align="center"><img src="res/readme/editor.png" width="800" alt="The image editor: a picture being cropped, with a red ring and arrow drawn on it and a number plate pixelated"></p>
+
+---
 
 Everything moves smoothly: popups, menus and buttons slide and fade in and out, nothing just pops.
+There's more on each part under [The modules](#the-modules).
 
 ## Get started
 

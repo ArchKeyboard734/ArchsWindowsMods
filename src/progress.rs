@@ -303,3 +303,9 @@ pub fn overlay_busy(now: f64) -> bool {
         o.values().any(|x| now - x.t < OVERLAY_IN_MS + 50.0 || x.gone.is_some())
     })
 }
+
+/// As if window `hwnd` had reported this progress (for the README's pictures).
+#[cfg(test)]
+pub fn pretend(hwnd: isize, frac: f32) {
+    PROG.with(|p| p.borrow_mut().insert(hwnd, P { state: TBPF_NORMAL, value: (frac * 65535.0) as u64 }));
+}

@@ -291,6 +291,8 @@ fn the_ways_to_type_a_name() {
     assert_eq!(group("code visual", "Visual Studio Code"), Some(1));
     // initials, numbers and mixes of them
     assert_eq!(group("cs2", "Counter-Strike 2"), Some(2));
+    assert_eq!(group("tf2", "Team Fortress 2"), Some(2));
+    assert_eq!(group("btd6", "Bloons TD 6"), Some(2));
     assert_eq!(group("vsc", "Visual Studio Code"), Some(2));
     assert_eq!(group("vscode", "Visual Studio Code"), Some(2));
     assert_eq!(group("gta 5", "Grand Theft Auto V"), Some(2));

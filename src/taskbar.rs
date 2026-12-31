@@ -5455,3 +5455,265 @@ fn attention_busy(now: f64) -> bool {
         a.values().any(|x| x.1.is_some() || now - x.0 < ATTN_FLASH_MS * ATTN_FLASHES + ATTN_SHRINK_MS + 50.0)
     })
 }
+
+/// The README's pictures of the taskbar (see pictures.rs). Not checks: they only draw.
+#[cfg(test)]
+mod readme {
+    use super::*;
+    use crate::pictures::{self, S};
+
+    const PANEL: i32 = 330; // everything here is in 96-dpi pixels, drawn S times as big
+    const GAP: i32 = 20;
+    const TRAY: [&str; 6] = ["tray cloud", "tray shield", "tray headset", "tray chat", "tray sync", "tray drop"];
+    const VOLUME: f32 = 0.6;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Is {
+        Pinned,
+        Open,
+        Front,
+        Minimised,
+        Loading,
+    }
+
+    const APPS: [(&str, Is); 10] = [
+        ("Files", Is::Open),
+        ("Web Browser", Is::Front),
+        ("Mail", Is::Open),
+        ("Chat", Is::Open),
+        ("Music Player", Is::Minimised),
+        ("Code Editor", Is::Open),
+        ("Downloads", Is::Loading),
+        ("Photos", Is::Pinned),
+        ("Notes", Is::Minimised),
+        ("Star Courier", Is::Pinned),
+    ];
+
+    fn px(v: i32) -> i32 {
+        (v as f64 * S) as i32
+    }
+
+    fn at(l: i32, t: i32, w: i32, h: i32) -> R {
+        R { l: px(l), t: px(t), r: px(l + w), b: px(t + h) }
+    }
+
+    fn mid(r: R) -> i32 {
+        ((r.t + r.b) as f64 / 2.0 / S) as i32
+    }
+
+    /// AWM's bar on the left, two columns wide and `h` high, with these apps: drawn by its own code.
+    unsafe fn bar_with(apps: &[(&str, Is)], h: i32) -> (Bar, Shared) {
+        let exe = |n: &str| format!("C:\\Demo\\{n}\\{n}.exe");
+        let paths: Vec<String> = apps.iter().map(|a| exe(a.0)).collect();
+        let mut sh = Shared::with_pins(&paths.iter().map(|p| p.as_str()).collect::<Vec<_>>());
+        let mut icons = HashMap::new();
+        for (name, is) in apps {
+            let n = px(32);
+            let icon = pictures::hicon(name, n);
+            // (app_icon() goes by this PC's own scaling, which isn't S)
+            let mut two = Back::new(n * 2, n);
+            for row in two.px_mut().chunks_exact_mut(2 * n as usize) {
+                row[n as usize..].fill(0xffffff);
+            }
+            pictures::put_icon(&two, icon, n / 2, n / 2, n);
+            pictures::put_icon(&two, icon, n + n / 2, n / 2, n);
+            let _ = GdiFlush();
+            icons.insert(icon, AppIcon { size: n, small: None, shadow: icon_shadow(two.px(), n as usize) });
+            two.free();
+            sh.pin_icons.push(icon);
+            if *is == Is::Pinned {
+                continue;
+            }
+            let hwnd = pictures::window().0 as isize;
+            let who = Who { path: exe(name), ..Who::default() };
+            sh.entries.push(Entry { hwnd, title: name.to_string(), icon, icon_at: 0.0, minimized: *is == Is::Minimised, who, src: 0, own: false, gone: None });
+            match is {
+                Is::Front => sh.active = hwnd,
+                Is::Loading => crate::progress::pretend(hwnd, 0.6),
+                _ => {}
+            }
+        }
+        sh.tray = TRAY
+            .iter()
+            .map(|n| TrayIcon { owner: 0, uid: 0, icon: pictures::hicon(n, px(16)), tip: String::new(), exe: String::new(), path: String::new(), overflow: false, system: false })
+            .collect();
+        sh.net = Net { wifi_up: true, signal: 80, ..Net::default() };
+        sh.audio = Audio { has_out: true, vol: VOLUME, ..Audio::default() };
+        sh.media = crate::media::Snap { active: true, playing: true, can_next: true, ..Default::default() };
+        let cfg = BarCfg { mon: 0, id: 0, edge: Edge::Left, thick: 2 * 48, show: SHOW_DEFAULT };
+        let mut bar = Bar {
+            hwnd: pictures::window(),
+            rect: R { l: 0, t: 0, r: px(cfg.thick), b: px(h) },
+            cfg,
+            scale: S,
+            hover: None,
+            press: None,
+            mode: Mode::Idle,
+            tracking: false,
+            scroll: 0,
+            last_dock_ms: 0.0,
+            last_move_ms: 0.0,
+            back: None,
+            fonts: None,
+            drag: None,
+            hov: [0.0; 6],
+            logo: 0.0,
+            qs_drag: None,
+            date_w: 0,
+            qs_pos: HashMap::new(),
+            anim: HashMap::new(),
+            sel: Sel::default(),
+            geom: (0, 0, 0, 0, Edge::Left),
+            anim_t: 0.0,
+        };
+        for _ in 0..40 {
+            paint(&mut bar, &sh, 48, &mut icons); // (until everything has slid into place)
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let _ = GdiFlush();
+        (bar, sh)
+    }
+
+    /// Two bars next to each other, each on a screen of its own with its name, and what to look at
+    /// as (which of the two, how far down, what it says).
+    unsafe fn side_by_side(file: &str, h: i32, bars: [(&Back, &str, &str); 2], notes: &[(usize, i32, String)]) {
+        let left = |p: usize| p as i32 * (PANEL + GAP);
+        let wide = |p: usize| (bars[p].0.w as f64 / S) as i32;
+        let mut svg = String::new();
+        for (p, (_, title, sub)) in bars.iter().enumerate() {
+            svg += &pictures::dusk(left(p), 0, PANEL, h);
+            let x = left(p) + wide(p) + 18;
+            svg += &format!(r##"<text x="{x}" y="36" font-size="21" font-weight="600" fill="#fff">{title}</text><text x="{x}" y="56" font-size="13.5" fill="#cfd2ee">{sub}</text>"##);
+        }
+        for (p, y, s) in notes {
+            let x = left(*p) + wide(*p);
+            svg += &format!(r##"<path d="M{} {y}h14" stroke="#fff" stroke-width="1.5" stroke-opacity=".7"/><text x="{}" y="{}" font-size="13.5" fill="#fff">{s}</text>"##, x + 4, x + 25, y + 5);
+        }
+        let w = 2 * PANEL + GAP;
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 {w} {h}" font-family="Segoe UI">{svg}</svg>"#);
+        let mut out = Back::new(px(w), px(h));
+        let all = R { l: 0, t: 0, r: out.w, b: out.h };
+        pictures::lay(&out, &pictures::draw(&svg, out.w, out.h), out.w, (0, 0), all, 0.0);
+        for (p, b) in bars.iter().enumerate() {
+            pictures::lay(&out, &pictures::solid(b.0), b.0.w, (px(left(p)), 0), all, 0.0);
+        }
+        pictures::save(file, &out, &[0, 1].map(|p| at(left(p), 0, PANEL, h)), px(10) as f32);
+        out.free();
+    }
+
+    #[test]
+    #[ignore]
+    fn readme_picture_of_small_quick_settings() {
+        const H: i32 = 430;
+        unsafe {
+            pictures::segoe();
+            let draw = |small: &[Qs]| {
+                QS_SMALL.with(|s| *s.borrow_mut() = small.to_vec());
+                let (bar, sh) = bar_with(&APPS[..5], H);
+                let lay = layout(&bar, &sh, 48);
+                (bar, lay)
+            };
+            let ((big, a), (small, b)) = (draw(&[]), draw(&QS_DEFAULT));
+            let of = |lay: &Layout, h: Hit| mid(item_rect(lay, h).unwrap());
+            // (each row of the app list holds two)
+            let more = (b.lines_vis - a.lines_vis) * 2;
+            assert!(more > 0);
+            let tray = of(&b, Hit::Tray(0));
+            let notes = [
+                (0, of(&a, Hit::Ez), "Media, snipping, network, volume".to_string()),
+                (1, (3 * 48 + tray - 12) / 2, format!("Room for {more} more apps")),
+                (1, of(&b, Hit::Ez), "The same four in one row".to_string()),
+            ];
+            let bars = [(big.back.as_ref().unwrap(), "Normal", "quick settings"), (small.back.as_ref().unwrap(), "Small", "quick settings")];
+            side_by_side("small", H, bars, &notes);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn readme_picture_of_the_taskbars() {
+        const H: i32 = 720;
+        unsafe {
+            pictures::segoe();
+            let (bar, sh) = bar_with(&APPS, H);
+            let lay = layout(&bar, &sh, 48);
+
+            // ---- the Windows 10 one, drawn after a real one: as wide as it is on the side by default,
+            // buttons 48 high with icons of 24, the tray two wide
+            let ww = 64;
+            let win = Back::new(px(ww), px(H));
+            let cv = win.canvas();
+            cv.fill(at(0, 0, ww, H), c(16, 16, 16));
+            let logo = |v: f32| v * 16.0 * S as f32 / 88.0;
+            for pane in [
+                [(0.0, 12.4), (36.0, 7.5), (36.0, 42.0), (0.0, 42.0)],
+                [(40.0, 6.9), (88.0, 0.0), (88.0, 42.0), (40.0, 42.0)],
+                [(0.0, 46.0), (36.0, 46.0), (36.0, 80.5), (0.0, 75.6)],
+                [(40.0, 46.0), (88.0, 46.0), (88.0, 88.0), (40.0, 81.1)],
+            ] {
+                cv.poly(&pane.map(|(x, y)| (px(24) as f32 + logo(x), px(12) as f32 + logo(y))), c(255, 255, 255), 1.0);
+            }
+            let mut y = 40;
+            for (name, is) in &APPS {
+                let cell = at(0, y, ww, 48);
+                match is {
+                    Is::Front => cv.fill(cell, c(62, 62, 62)),
+                    Is::Loading => cv.fill(at(0, y, ww * 6 / 10, 48), c(18, 104, 46)),
+                    _ => {}
+                }
+                if *is != Is::Pinned {
+                    let short = if *is == Is::Front { 0 } else { 5 };
+                    cv.fill(at(0, y + short, 2, 48 - 2 * short), c(118, 185, 237));
+                }
+                pictures::put_icon(&win, pictures::hicon(name, px(24)), px(ww / 2), px(y + 24), px(24));
+                y += 48;
+            }
+            let _ = GdiFlush();
+            let foot = H - 5 - 40 - 38;
+            let tray_top = foot - 4 * 24 - 4;
+            let (tx, ty) = (|i: i32| px(ww / 2 - 12 + i % 2 * 24), |i: i32| px(tray_top + 12 + i / 2 * 24));
+            for (i, n) in TRAY.iter().enumerate() {
+                pictures::put_icon(&win, pictures::hicon(n, px(16)), tx(i as i32), ty(i as i32), px(16));
+            }
+            let _ = GdiFlush();
+            let white = c(255, 255, 255);
+            cv.wifi(tx(6) as f32, ty(6) as f32, px(14) as f32, 3, white, c(88, 88, 88), false);
+            cv.speaker(tx(7) as f32, ty(7) as f32, px(17) as f32, VOLUME, false, white);
+            let t = GetLocalTime();
+            let small = make_font(px(12), 400);
+            for (i, s) in [format!("{}:{:02}", t.wHour, t.wMinute), format!("{:02}/{:02}/{}", t.wDay, t.wMonth, t.wYear)].iter().enumerate() {
+                text(win.dc, small, s, at(0, foot + 3 + i as i32 * 16, ww, 16), white, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+            let _ = GdiFlush();
+            // (the notifications button, and the strip that shows the desktop)
+            let (l, tp) = (px(ww / 2) as f32, px(H - 5 - 20) as f32);
+            let k = S as f32;
+            let note = [(-7.5, -6.5), (7.5, -6.5), (7.5, 4.5), (2.5, 4.5), (-1.5, 8.0), (-1.5, 4.5), (-7.5, 4.5), (-7.5, -6.5)].map(|(x, y)| (l + x * k, tp + y * k));
+            for w in note.windows(2) {
+                cv.line(w[0].0, w[0].1, w[1].0, w[1].1, 1.2 * k, white, 1.0);
+            }
+            cv.fill(R { b: px(H - 5) + 1, ..at(0, H - 5, ww, 1) }, c(70, 70, 70));
+
+            // ---- side by side, with what to look at
+            let row = |n: usize| mid(lay.items[n].0);
+            let of = |want: Hit| item_rect(&lay, want).map(mid).unwrap();
+            let loading = sh.entries.iter().find(|e| e.title == "Downloads").unwrap().hwnd;
+            let notes = [
+                (0, 40 + 48 + 24, "One column of small icons"),
+                (0, tray_top + 48, "Network and volume among the rest"),
+                (0, foot + 19, "A small clock"),
+                (1, row(3) + 24, "Two columns, bigger icons"),
+                (1, of(Hit::Win(loading)) + 19, "Downloads fill up under the icon"),
+                (1, (row(10) + 24 + of(Hit::Tray(0)) - 12) / 2, "Room for more apps"),
+                (1, of(Hit::Tray(0)) + 12, "Tray icons"),
+                (1, of(Hit::MediaPlay), "Pause and skip your music"),
+                (1, of(Hit::Ez), "Snip and edit images"),
+                (1, of(Hit::Wifi), "Network and volume"),
+                (1, mid(lay.clock), "A big clock"),
+            ]
+            .map(|(p, y, s)| (p, y, s.to_string()));
+            let bars = [(&win, "Windows 10", "as wide as it is by default"), (bar.back.as_ref().unwrap(), "AWM", "two columns wide")];
+            side_by_side("taskbar", H, bars, &notes);
+        }
+    }
+}

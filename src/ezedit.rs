@@ -3447,6 +3447,47 @@ mod tests {
         assert_eq!(e.deg, 0.0);
     }
 
+    /// Not a check: the README's picture of the editor (see pictures.rs).
+    #[test]
+    #[ignore]
+    fn readme_picture_of_the_editor() {
+        use crate::pictures;
+        const S: f64 = 1.6;
+        let px = |v: f64| (v * S) as i32;
+        let (w, h) = (px(TOOLBAR_W), px(620.0));
+        unsafe {
+            pictures::segoe();
+            let mut e = new_ed(HWND::default(), 0, S, Img { px: pictures::holiday(), w: 1600, h: 900 }, None);
+            // the number plate is nobody's business
+            press(&mut e, Btn::Tool(Tool::Pixel));
+            e.size = slider_for(1, 14.0);
+            e.drag = vec![(1118.0, 716.0), (1262.0, 770.0)];
+            commit_drag(&mut e);
+            // and by hand: a ring around the cabin, with an arrow to it
+            press(&mut e, Btn::Tool(Tool::Pen));
+            press(&mut e, Btn::Color(1));
+            e.size = slider_for(0, 9.0);
+            let ring = (0..=80).map(|i| {
+                let t = i as f32 / 80.0 * 6.7 - 2.0;
+                let r = 1.0 + 0.035 * (2.3 * t).sin() + 0.0009 * i as f32;
+                (424.0 + 122.0 * r * t.cos(), 572.0 + 92.0 * r * t.sin())
+            });
+            let shaft = (0..=30).map(|i| {
+                let t = i as f32 / 30.0;
+                (800.0 - 226.0 * t, 330.0 + 178.0 * t - 70.0 * (t * std::f32::consts::PI).sin())
+            });
+            for line in [ring.collect::<Vec<_>>(), shaft.collect(), vec![(590.0, 458.0), (582.0, 482.0), (574.0, 508.0), (600.0, 507.0), (628.0, 502.0)]] {
+                e.drag = line;
+                commit_drag(&mut e);
+            }
+            e.crop = R { l: 130, t: 90, r: 1470, b: 850 };
+            let mut b = render(&mut e, w, h);
+            let _ = GdiFlush();
+            pictures::save("editor", &b, &[R { l: 0, t: 0, r: w, b: h }], (popfx::RADIUS * S) as f32);
+            b.free();
+        }
+    }
+
     /// Not a check but a look: `cargo test -- --ignored pictures` draws the editor to %AWM_PICS%.
     #[test]
     #[ignore]

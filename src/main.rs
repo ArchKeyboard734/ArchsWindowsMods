@@ -24,6 +24,8 @@ mod hovercard;
 mod launcher;
 mod media;
 mod open;
+#[cfg(test)]
+mod pictures;
 mod popfx;
 mod progress;
 mod screen;
